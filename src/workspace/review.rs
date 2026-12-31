@@ -3,16 +3,31 @@ pub(super) struct Edit {
     path: PathBuf,
     before: String,
     after: String,
+    pub(super) row: usize,
 }
-fn replace(body: &str, re: &regex::Regex, value: &str) -> String {
+fn replace(body: &str, re: &regex::Regex, value: &str) -> anyhow::Result<String> {
     // Text search is line-based. Preserve original line boundaries.
     let mut result = String::new();
     for row in body.split_inclusive('\n') {
         let text = row.trim_end_matches(['\r', '\n']);
-        result.push_str(&re.replace_all(text, regex::NoExpand(value)));
+        let mut from = 0;
+        for m in re.find_iter(text) {
+            anyhow::ensure!(
+                result.len() + m.start() - from + value.len() <= 16 * 1024 * 1024,
+                "Replacement exceeds 16 MiB"
+            );
+            result.push_str(&text[from..m.start()]);
+            result.push_str(value);
+            from = m.end();
+        }
+        result.push_str(&text[from..]);
         result.push_str(&row[text.len()..]);
     }
-    result
+    anyhow::ensure!(
+        result.len() <= 16 * 1024 * 1024,
+        "Replacement exceeds 16 MiB"
+    );
+    Ok(result)
 }
 impl Workspace {
     pub(super) fn review(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -54,6 +69,7 @@ impl Workspace {
                     let mut edits = vec![];
                     let mut diff = String::new();
                     let mut total = 0;
+                    let mut row = 0;
                     for path in paths {
                         anyhow::ensure!(
                             fs::metadata(&path)?.len() <= 16 * 1024 * 1024,
@@ -65,7 +81,7 @@ impl Workspace {
                         } else {
                             fs::read_to_string(&path)?.replace("\r\n", "\n")
                         };
-                        let new = replace(&old, &re, &value);
+                        let new = replace(&old, &re, &value)?;
                         if old == new {
                             continue;
                         }
@@ -75,6 +91,7 @@ impl Workspace {
                             "Replacement preview exceeds 64 MiB"
                         );
                         let file = path.display().to_string();
+                        let start = diff.len();
                         diff.push_str(
                             &similar::TextDiff::from_lines(&old, &new)
                                 .unified_diff()
@@ -86,7 +103,9 @@ impl Workspace {
                             path,
                             before: disk::hash(&old),
                             after: new,
+                            row,
                         });
+                        row += diff[start..].lines().count();
                     }
                     anyhow::Ok((edits, diff))
                 })
@@ -224,7 +243,7 @@ impl Workspace {
 #[core::prelude::v1::test]
 fn preserves_line_endings_and_literal_dollars() {
     assert_eq!(
-        replace("a\r\na", &regex::Regex::new("^a").unwrap(), "$1"),
+        replace("a\r\na", &regex::Regex::new("^a").unwrap(), "$1").unwrap(),
         "$1\r\n$1"
     );
 }

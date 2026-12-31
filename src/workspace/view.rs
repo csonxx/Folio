@@ -443,7 +443,10 @@ impl Workspace {
                                         h.detail.clone()
                                     } else {
                                         let rel = relative_path(&h.path, &s.roots);
-                                        if matches!(mode, Files | Remove | Worktrees | Favorites) {
+                                        if matches!(
+                                            mode,
+                                            Files | Review | Remove | Worktrees | Favorites
+                                        ) {
                                             rel
                                         } else {
                                             if mode == Search {
@@ -927,53 +930,54 @@ impl Render for Workspace {
                     .child(col().h_full().flex_1().overflow_hidden().when_else(
                         main.is_some() || self.mode == Review,
                         |d| {
-                            d.child(self.tabs(cx)).child(
-                                row()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .when_some(main.filter(|_| self.mode != Review), |d, i| {
-                                        d.child(self.pane(i, cx))
-                                    })
-                                    .when_some(side.filter(|i| Some(*i) != main), |d, i| {
-                                        d.child(div().h_full().w_px().bg(line))
-                                            .child(self.pane(i, cx))
-                                    })
-                                    .when_some(self.preview.as_ref(), |d, (title, editor)| {
-                                        d.child(
-                                            col()
-                                                .flex_1()
-                                                .h_full()
-                                                .border_l_1()
-                                                .border_color(line)
-                                                .child(
-                                                    row()
-                                                        .h(px(29.))
-                                                        .px_2()
-                                                        .justify_between()
-                                                        .child(title.clone())
-                                                        .child(self.button(
-                                                            if self.mode == Review {
-                                                                Explorer
-                                                            } else {
-                                                                Split
-                                                            },
-                                                            "circle-x",
-                                                            cx,
-                                                        )),
-                                                )
-                                                .child(
-                                                    Editor::new(editor)
-                                                        .appearance(false)
-                                                        .readonly(true)
-                                                        .h_full()
-                                                        .font_family(
-                                                            cx.theme().mono_font_family.clone(),
-                                                        )
-                                                        .text_size(px(self.zoom)),
-                                                ),
-                                        )
-                                    }),
-                            )
+                            d.when(self.mode != Review, |d| d.child(self.tabs(cx)))
+                                .child(
+                                    row()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .when_some(main.filter(|_| self.mode != Review), |d, i| {
+                                            d.child(self.pane(i, cx))
+                                        })
+                                        .when_some(side.filter(|i| Some(*i) != main), |d, i| {
+                                            d.child(div().h_full().w_px().bg(line))
+                                                .child(self.pane(i, cx))
+                                        })
+                                        .when_some(self.preview.as_ref(), |d, (title, editor)| {
+                                            d.child(
+                                                col()
+                                                    .flex_1()
+                                                    .h_full()
+                                                    .border_l_1()
+                                                    .border_color(line)
+                                                    .child(
+                                                        row()
+                                                            .h(px(29.))
+                                                            .px_2()
+                                                            .justify_between()
+                                                            .child(title.clone())
+                                                            .child(self.button(
+                                                                if self.mode == Review {
+                                                                    Explorer
+                                                                } else {
+                                                                    Split
+                                                                },
+                                                                "circle-x",
+                                                                cx,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Editor::new(editor)
+                                                            .appearance(false)
+                                                            .readonly(true)
+                                                            .h_full()
+                                                            .font_family(
+                                                                cx.theme().mono_font_family.clone(),
+                                                            )
+                                                            .text_size(px(self.zoom)),
+                                                    ),
+                                            )
+                                        }),
+                                )
                         },
                         |d| d.child(self.welcome(cx)),
                     )),

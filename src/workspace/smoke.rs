@@ -370,9 +370,48 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
                 1
             );
             println!("Folio native smoke OK · {:?}", launched.elapsed());
-            cx.quit();
+            if std::env::var_os("FOLIO_SOAK_SECONDS").is_none() {
+                cx.quit();
+            }
         })
         .unwrap();
+        if let Some(seconds) = std::env::var("FOLIO_SOAK_SECONDS")
+            .ok()
+            .map(|s| s.parse::<u64>().expect("integer seconds"))
+        {
+            let start = std::time::Instant::now();
+            let mut n = 0;
+            while start.elapsed() < Duration::from_secs(seconds) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                this.update_in(cx, |s, w, cx| {
+                    let p = s.roots[0].join(format!("file-{}.txt", n % 10));
+                    s.open(Hit::file(p), false, w, cx);
+                    assert_eq!(s.current().unwrap().body(cx), "fixture");
+                    assert!(
+                        s.tabs
+                            .iter()
+                            .filter(|t| t.editor.is_some() && !t.dirty)
+                            .count()
+                            <= 3
+                    );
+                    if n % 20 == 0 {
+                        s.action(Files, w, cx)
+                    }
+                    if n % 20 == 2 {
+                        s.action(Explorer, w, cx)
+                    }
+                    n += 1;
+                })
+                .unwrap();
+            }
+            this.update(cx, |_, cx| {
+                println!("Folio soak OK · {n} tab switches");
+                cx.quit();
+            })
+            .unwrap();
+        }
     })
     .detach();
 }

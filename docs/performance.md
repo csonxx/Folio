@@ -51,3 +51,13 @@ Single runs of the packaged arm64 binary with a fresh profile and no language se
 The packaged CLI indexed the generated corpus in 2.112 s and rescanned it in 2 ms with zero files reparsed. The first frame precedes index completion. Earlier development builds ran under substantially different CPU load, so these samples cannot establish a speedup. To repeat the package tests add `--binary dist/Folio.app/Contents/MacOS/Folio` to either Python probe.
 
 This local package used Rust 1.98 with the DropGuard feature enabled for GPUI only and Xcode's strip utility before signing. The same source passed `cargo check --locked --all-targets` on stable Rust 1.101. Use the stable toolchain for a source build.
+
+## Repeated tab loading
+
+Run the packaged desktop executable with `--smoke` and set `FOLIO_SOAK_SECONDS` to the desired number of seconds. The opt-in loop uses a temporary project and a target of three live editor buffers. It cycles ten files and repeatedly opens and dismisses file search while checking the focused contents and loaded buffer count. A dirty pinned buffer remains open. It quits on completion. Example for an eight-hour run on a graphical Mac
+
+```sh
+FOLIO_SOAK_SECONDS=28800 dist/Folio.app/Contents/MacOS/Folio --smoke
+```
+
+Sample this process separately for resident memory. A stable live buffer count alone cannot establish a memory bound. This synthetic workload excludes language servers and external tools.

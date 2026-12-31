@@ -632,6 +632,13 @@ impl Workspace {
         };
         let mode = self.mode;
         if mode == Review {
+            if let (Some(edit), Some((_, state))) = (self.edits.get(i), self.preview.as_ref()) {
+                state.update(cx, |e, cx| {
+                    e.set_cursor_position(Position::new(edit.row as u32, 0), w, cx)
+                });
+                self.selected = i;
+                cx.notify();
+            }
             return;
         }
         if mode == CompleteWord {
@@ -871,7 +878,9 @@ impl Workspace {
         if self.mode == Review {
             self.edits.clear();
             self.preview = None;
-            self.mode = Explorer;
+            if m != Explorer {
+                self.mode = Explorer;
+            }
         }
         self.remember_search(cx);
         self.cancel_query();
