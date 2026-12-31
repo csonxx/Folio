@@ -19,6 +19,7 @@ use std::{
 };
 
 mod commands;
+mod explorer;
 mod navigation;
 mod smoke;
 mod terminal;
@@ -55,6 +56,9 @@ const SHORTCUTS: &[(Msg, &str)] = &[
     (Close, "W"),
     (Language, ""),
     (Theme, ""),
+    (Favorites, ""),
+    (Compact, ""),
+    (Collapse, ""),
     (Remove, ""),
     (Discard, ""),
 ];
@@ -104,11 +108,14 @@ impl Tab {
 }
 #[derive(Clone)]
 struct Row {
+    label: String,
     path: PathBuf,
     depth: usize,
     dir: bool,
 }
 struct Snapshot {
+    folders: Vec<PathBuf>,
+    marks: HashMap<PathBuf, char>,
     paths: Arc<Vec<PathBuf>>,
     branch: String,
     changes: Vec<Hit>,
@@ -129,6 +136,7 @@ pub struct Workspace {
     lang: usize,
     light: bool,
     sidebar: bool,
+    tree: explorer::Tree,
     mode: Msg,
     query: Entity<InputState>,
     hits: Vec<Hit>,
@@ -204,6 +212,10 @@ impl Workspace {
             current: self.current().map(|t| t.path.clone()),
             lang: self.lang,
             light: self.light,
+            favorites: self.tree.favorites.clone(),
+            sidebar_width: Some(self.tree.width),
+            compact: self.tree.compact,
+            outline_open: self.tree.outline_open,
         };
         if let Err(e) = disk::persist(&disk::session(), &serde_json::to_vec(&session).unwrap()) {
             eprintln!("{e}");
@@ -247,6 +259,7 @@ impl Workspace {
             lang,
             light: session.light,
             sidebar: true,
+            tree: explorer::Tree::new(&session, w, cx),
             mode: Explorer,
             query: query.clone(),
             hits: vec![],
@@ -293,12 +306,15 @@ impl Workspace {
                         continue;
                     };
                     let dir = root.clone();
-                    let (watcher, paths) = cx
+                    let (watcher, paths, folders) = cx
                         .background_executor()
                         .spawn(async move {
                             // Subscribe before scanning so changes during the scan queue a refresh.
                             let watcher = start_watch.map(|tx| Self::watch(&dir, tx));
-                            (watcher, Arc::new(files(&dir)))
+                            let mut folders = vec![];
+                            let paths = scan(&dir, Some(&mut folders));
+                            folders.sort_unstable();
+                            (watcher, Arc::new(paths), folders)
                         })
                         .await;
                     let Ok(true) = this.update_in(cx, |s, w, cx| {
@@ -314,14 +330,18 @@ impl Workspace {
                         }
                         let snapshot =
                             s.snapshots.entry(root.clone()).or_insert_with(|| Snapshot {
+                                folders: vec![],
+                                marks: HashMap::new(),
                                 paths: Arc::new(vec![]),
                                 branch: String::new(),
                                 changes: vec![],
                             });
-                        let changed = paths != snapshot.paths;
+                        let changed = paths != snapshot.paths || folders != snapshot.folders;
+                        snapshot.folders = folders;
                         snapshot.paths = paths.clone();
                         if changed {
                             s.rebuild();
+                            s.scroll_active();
                             if s.mode == Files {
                                 s.filter(w, cx)
                             }
@@ -350,6 +370,18 @@ impl Workspace {
                                 return;
                             };
                             snapshot.branch = branch;
+                            snapshot.marks = changes
+                                .iter()
+                                .filter_map(|h| {
+                                    let code = h
+                                        .label
+                                        .chars()
+                                        .take(2)
+                                        .filter(|c| !c.is_whitespace())
+                                        .last()?;
+                                    Some((h.path.clone(), code))
+                                })
+                                .collect();
                             snapshot.changes = changes;
                             if let Err(e) = res {
                                 s.error(e)
@@ -445,62 +477,6 @@ impl Workspace {
         let _ = self.events.try_send(root);
         self.rebuild();
     }
-    fn rebuild(&mut self) {
-        self.rows.clear();
-        for root in &self.roots {
-            self.rows.push(Row {
-                path: root.clone(),
-                depth: 0,
-                dir: true,
-            });
-            let Some(s) = self.snapshots.get(root) else {
-                continue;
-            };
-            if !self.expanded.contains(root) {
-                continue;
-            }
-            let mut nodes = std::collections::BTreeMap::new();
-            for p in s.paths.iter() {
-                let mut cur = root.clone();
-                for part in p.strip_prefix(root).unwrap().components() {
-                    cur.push(part);
-                    let dir = &cur != p;
-                    nodes.entry(cur.clone()).or_insert(dir);
-                    if !self.expanded.contains(&cur) {
-                        break;
-                    }
-                }
-            }
-            fn append(
-                dir: &Path,
-                depth: usize,
-                tree: &mut HashMap<PathBuf, Vec<Row>>,
-                out: &mut Vec<Row>,
-            ) {
-                let Some(mut items) = tree.remove(dir) else {
-                    return;
-                };
-                items.sort_by_key(|r| !r.dir);
-                for mut item in items {
-                    item.depth = depth;
-                    let p = item.path.clone();
-                    out.push(item);
-                    append(&p, depth + 1, tree, out);
-                }
-            }
-            let mut tree = HashMap::new();
-            for (p, dir) in nodes {
-                tree.entry(p.parent().unwrap().to_owned())
-                    .or_insert_with(Vec::new)
-                    .push(Row {
-                        path: p,
-                        dir,
-                        depth: 0,
-                    });
-            }
-            append(root, 1, &mut tree, &mut self.rows);
-        }
-    }
     fn select(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         if self.active != Some(i) {
             self.cancel_query();
@@ -508,16 +484,8 @@ impl Workspace {
         self.active = Some(i);
         self.info.clear();
         self.preview = None;
-        let mut expanded = false;
-        for ancestor in self.tabs[i].path.ancestors().skip(1) {
-            if self.roots.contains(&ancestor.to_path_buf()) {
-                break;
-            }
-            expanded |= self.expanded.insert(ancestor.to_owned());
-        }
-        if expanded {
-            self.rebuild();
-        }
+        self.follow_file();
+        self.refresh_outline(cx);
         let t = &self.tabs[i];
         t.editor.update(cx, |e, cx| e.focus(w, cx));
         w.set_window_title(&format!("{} — Folio", base(&t.path)));
@@ -569,9 +537,16 @@ impl Workspace {
                     return;
                 };
                 if matches!(event, InputEvent::Focus) {
-                    s.active = Some(i)
+                    if s.active != Some(i) {
+                        s.active = Some(i);
+                        s.follow_file();
+                        s.refresh_outline(cx);
+                    }
                 }
                 if matches!(event, InputEvent::Change) {
+                    if s.active == Some(i) {
+                        s.refresh_outline(cx);
+                    }
                     let t = &mut s.tabs[i];
                     t.dirty = true;
                     let p = t.path.clone();

@@ -73,6 +73,32 @@ impl Workspace {
         });
         let active = self.root();
         match mode {
+            Favorites => {
+                self.hits = self
+                    .tree
+                    .favorites
+                    .iter()
+                    .filter(|p| p.to_string_lossy().to_lowercase().contains(&q))
+                    .cloned()
+                    .map(Hit::file)
+                    .collect();
+            }
+            Settings => {
+                self.hits = [Language, Theme, Compact, Commands]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(line, m)| Hit {
+                        label: self.t(m).into(),
+                        line,
+                        detail: match m {
+                            Language => LANGS[self.lang].1.into(),
+                            Compact if self.tree.compact => "✓".into(),
+                            _ => String::new(),
+                        },
+                        ..Default::default()
+                    })
+                    .collect()
+            }
             Commands => {
                 self.hits = SHORTCUTS
                     .iter()
@@ -235,6 +261,13 @@ impl Workspace {
             return;
         };
         let mode = self.mode;
+        if mode == Settings {
+            self.action([Language, Theme, Compact, Commands][h.line], w, cx);
+            if self.mode == Settings {
+                self.filter(w, cx);
+            }
+            return;
+        }
         if mode == Commands {
             self.mode = Explorer;
             self.action(SHORTCUTS[h.line].0, w, cx);
@@ -272,17 +305,19 @@ impl Workspace {
                 .detach();
             }
         } else if mode == Remove {
-            self.roots.retain(|p| p != &h.path);
-            self.snapshots.remove(&h.path);
-            self.ready.remove(&h.path);
-            self.watchers.remove(&h.path);
+            self.remove_root(&h.path);
+        } else if mode == Favorites && h.path.is_dir() {
+            self.reveal_folder(&h.path);
+            if !self.roots.iter().any(|r| h.path.starts_with(r)) {
+                self.add(h.path.clone());
+            }
             self.rebuild();
         } else {
             if let Some(t) = self.current() {
                 self.back.push(t.location(cx));
                 self.forward.clear();
             }
-            self.open(h, mode != Files && mode != Changes, w, cx);
+            self.open(h, !matches!(mode, Files | Changes | Favorites), w, cx);
             if matches!(
                 mode,
                 Search | Refs | Outline | Changes | FindRefs | Calls | Imports
@@ -298,7 +333,7 @@ impl Workspace {
         self.refocus(w, cx);
         cx.notify();
     }
-    fn refocus(&self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn refocus(&self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = self.current() {
             t.editor.update(cx, |e, cx| e.focus(w, cx))
         } else {
@@ -317,6 +352,7 @@ impl Workspace {
         self.tabs.remove(i);
         if self.tabs.is_empty() {
             self.active = None;
+            self.refresh_outline(cx);
             self.preview = None;
             self.focus.focus(w, cx)
         } else {
@@ -338,7 +374,16 @@ impl Workspace {
         self.cancel_query();
         self.busy = false;
         self.info.clear();
+        self.tree.edit = None;
         match m {
+            Compact => {
+                self.tree.compact = !self.tree.compact;
+                self.rebuild();
+            }
+            Collapse => {
+                self.expanded.clear();
+                self.rebuild();
+            }
             Open | File => {
                 let rx = cx.prompt_for_paths(PathPromptOptions {
                     directories: m == Open,
@@ -614,7 +659,11 @@ impl Workspace {
         } else {
             mods.control
         };
-        if primary && key == "q" {
+        if self.tree.edit.is_some() && key == "escape" {
+            self.tree.edit = None;
+            self.refocus(w, cx);
+            cx.notify();
+        } else if primary && key == "q" {
             if self.flush(cx) {
                 cx.quit()
             }
@@ -666,7 +715,10 @@ impl Workspace {
     }
 }
 pub(super) fn filterable(m: Msg) -> bool {
-    matches!(m, Search | Files | Symbols | Outline | Commands | Changes)
+    matches!(
+        m,
+        Search | Files | Symbols | Outline | Commands | Changes | Favorites
+    )
 }
 pub(super) fn relative_path(p: &Path, roots: &[PathBuf]) -> String {
     roots

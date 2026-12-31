@@ -1,5 +1,7 @@
 mod cli;
 mod disk;
+#[cfg(feature = "desktop")]
+mod filetypes;
 mod index;
 mod locale;
 mod lsp;
@@ -49,7 +51,7 @@ fn desktop(args: Vec<std::ffi::OsString>, smoke: bool) -> anyhow::Result<()> {
         .filter_map(|p| std::path::Path::new(p).canonicalize().ok())
         .collect::<Vec<_>>();
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(filetypes::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             LanguageRegistry::singleton().register(

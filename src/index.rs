@@ -246,13 +246,23 @@ pub fn skip(p: &Path) -> bool {
     )
 }
 pub fn files(root: &Path) -> Vec<PathBuf> {
+    scan(root, None)
+}
+pub fn scan(root: &Path, mut folders: Option<&mut Vec<PathBuf>>) -> Vec<PathBuf> {
     let mut out: Vec<_> = ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
         .filter_entry(|e| e.depth() == 0 || !skip(e.path()))
         .build()
         .flatten()
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .filter(|e| {
+            if e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) {
+                if let Some(dirs) = folders.as_deref_mut() {
+                    dirs.push(e.path().to_owned());
+                }
+            }
+            e.file_type().is_some_and(|t| t.is_file())
+        })
         .map(|e| e.into_path())
         .collect();
     out.sort_unstable();

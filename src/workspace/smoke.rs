@@ -27,6 +27,35 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
             }
             s.action(Language, w, cx);
             s.choose(0, w, cx);
+            for mode in [Search, Changes, Symbols, Favorites, Settings] {
+                s.toggle_panel(mode, w, cx);
+                assert!(s.sidebar && s.mode == mode);
+                s.toggle_panel(mode, w, cx);
+                assert!(!s.sidebar);
+            }
+            s.toggle_panel(Explorer, w, cx);
+            let root = s.roots[0].clone();
+            let service = root.join("service.go");
+            s.tree_action(Star, &service, w, cx);
+            s.action(Favorites, w, cx);
+            assert_eq!(s.hits[0].path, service);
+            s.action(Explorer, w, cx);
+            s.tree_action(NewFolder, &root, w, cx);
+            s.tree
+                .name
+                .update(cx, |e, cx| e.set_value("test subdir", w, cx));
+            s.finish_name(w, cx);
+            let folder = root.join("test subdir");
+            assert!(folder.is_dir());
+            let moved = folder.join("moved.go");
+            s.relocate(&service, Some(moved.clone()), w, cx);
+            assert!(moved.exists() && !service.exists());
+            assert_eq!(s.tree.favorites[0], moved);
+            s.relocate(&moved, Some(service.clone()), w, cx);
+            assert_eq!(s.tree.favorites[0], service);
+            s.tree_action(Unstar, &service, w, cx);
+            assert!(s.tree.favorites.is_empty());
+            s.tree.outline_open = true;
             s.action(Definition, w, cx);
         })
         .unwrap();
@@ -57,6 +86,15 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
         this.update_in(cx, |s, w, cx| {
             let t = s.current().unwrap();
             assert!(t.dirty);
+            let protected = t.path.clone();
+            s.relocate(
+                &protected,
+                Some(protected.with_file_name("unsafe.go")),
+                w,
+                cx,
+            );
+            assert!(protected.exists());
+            let t = s.current().unwrap();
             let path = t.path.clone();
             assert!(disk::draft(&path).exists());
             // Reopen the buffer from its recovery copy before saving it.

@@ -22,6 +22,20 @@ macro_rules! messages {
     }
 }
 messages! {
+Favorites=>["Favorites","收藏夹","收藏夾","รายการโปรด","Избранное","Favoritos","Favoris","Favoriten"];
+Star=>["Add to favorites","添加到收藏夹","加入收藏夾","เพิ่มในรายการโปรด","В избранное","Añadir a favoritos","Ajouter aux favoris","Zu Favoriten hinzufügen"];
+Unstar=>["Remove from favorites","取消收藏","移除收藏","ลบจากรายการโปรด","Убрать из избранного","Quitar de favoritos","Retirer des favoris","Aus Favoriten entfernen"];
+NewFolder=>["New folder","新建文件夹","新增資料夾","โฟลเดอร์ใหม่","Новая папка","Nueva carpeta","Nouveau dossier","Neuer Ordner"];
+Collapse=>["Collapse all","全部折叠","全部摺疊","ยุบทั้งหมด","Свернуть всё","Contraer todo","Tout réduire","Alle einklappen"];
+Compact=>["Compact folders","紧凑目录","精簡資料夾","โฟลเดอร์แบบย่อ","Компактные папки","Carpetas compactas","Dossiers compacts","Kompakte Ordner"];
+Rename=>["Rename","重命名","重新命名","เปลี่ยนชื่อ","Переименовать","Renombrar","Renommer","Umbenennen"];
+CopyPath=>["Copy path","复制路径","複製路徑","คัดลอกพาธ","Копировать путь","Copiar ruta","Copier le chemin","Pfad kopieren"];
+CopyRelative=>["Copy relative path","复制相对路径","複製相對路徑","คัดลอกพาธสัมพัทธ์","Копировать относительный путь","Copiar ruta relativa","Copier le chemin relatif","Relativen Pfad kopieren"];
+Reveal=>["Show in file manager","在文件管理器中显示","在檔案管理員中顯示","แสดงในตัวจัดการไฟล์","Показать в проводнике","Mostrar en el explorador","Afficher dans le gestionnaire","Im Dateimanager anzeigen"];
+Trash=>["Move to trash","移到废纸篓","移到垃圾桶","ย้ายไปถังขยะ","В корзину","Mover a la papelera","Mettre à la corbeille","In den Papierkorb"];
+Cancel=>["Cancel","取消","取消","ยกเลิก","Отмена","Cancelar","Annuler","Abbrechen"];
+Settings=>["Settings","设置","設定","การตั้งค่า","Настройки","Configuración","Paramètres","Einstellungen"];
+InvalidName=>["Invalid name","名称无效","名稱無效","ชื่อไม่ถูกต้อง","Недопустимое имя","Nombre no válido","Nom incorrect","Ungültiger Name"];
 Explorer=>["Explorer","资源管理器","檔案總管","ตัวสำรวจ","Проводник","Explorador","Explorateur","Explorer"];
 Open=>["Open folder","打开文件夹","開啟資料夾","เปิดโฟลเดอร์","Открыть папку","Abrir carpeta","Ouvrir un dossier","Ordner öffnen"];
 File=>["Open file","打开文件","開啟檔案","เปิดไฟล์","Открыть файл","Abrir archivo","Ouvrir un fichier","Datei öffnen"];

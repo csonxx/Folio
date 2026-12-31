@@ -1,3 +1,4 @@
+mod sidebar;
 use super::commands::*;
 use super::*;
 use gpui_kit::component::{
@@ -19,27 +20,58 @@ fn icon(name: &str) -> Svg {
         .flex_shrink_0()
 }
 fn file_icon(path: &Path) -> impl IntoElement {
-    let (label, color) = match language(path) {
-        "go" => ("go", 0x5ab9ed),
-        "python" => ("py", 0xffce71),
-        "rust" => ("rs", 0xff9865),
-        "dart" => ("◆", 0x4bc5eb),
-        "javascript" => ("JS", 0xf3df69),
-        "typescript" | "tsx" => ("TS", 0x63a7fc),
-        "json" => ("{}", 0xe3ba74),
-        "markdown" => ("M", 0x7fa6e9),
-        _ => ("", 0x999999),
+    let lang = match base(path) {
+        "go.mod" | "go.sum" => "go",
+        "Cargo.toml" => "cargo",
+        "Cargo.lock" => "lock",
+        _ => language(path),
     };
-    row().w(px(19.)).flex_shrink_0().justify_center().when_else(
-        label.is_empty(),
-        |d| d.child(icon("file")),
-        |d| {
-            d.text_color(rgb(color))
+    let badge = row()
+        .relative()
+        .w(px(19.))
+        .h(px(18.))
+        .flex_shrink_0()
+        .justify_center();
+    match lang {
+        "python" => badge
+            .child(icon("lang-python").size(px(16.)).text_color(rgb(0x67b8ec)))
+            .child(
+                icon("lang-python")
+                    .absolute()
+                    .size(px(16.))
+                    .text_color(rgb(0xffce63))
+                    .with_transformation(Transformation::rotate(radians(std::f32::consts::PI))),
+            ),
+        "javascript" | "typescript" | "tsx" => badge.child(
+            div()
+                .text_size(px(10.5))
                 .font_weight(FontWeight::BOLD)
-                .text_size(px(11.))
-                .child(label)
-        },
-    )
+                .text_color(rgb(if lang == "javascript" {
+                    0xeab736
+                } else {
+                    0x539bf4
+                }))
+                .child(if lang == "javascript" { "JS" } else { "TS" }),
+        ),
+        _ => {
+            let (name, color) = match lang {
+                "go" => ("lang-go", 0x34bedd),
+                "dart" => ("lang-dart", 0x33bcf5),
+                "cargo" => ("package", 0xe3a76b),
+                "rust" => ("settings", 0xf49359),
+                "markdown" => ("book-open", 0x7fa6e9),
+                "json" => ("braces", 0xe3ba74),
+                "lock" => ("lock", 0xa3aab5),
+                "yaml" | "toml" => ("sliders-horizontal", 0x91b7a1),
+                _ => ("file", 0x999da5),
+            };
+            badge.child(
+                icon(name)
+                    .size(px(if lang == "go" { 19. } else { 15. }))
+                    .text_color(rgb(color)),
+            )
+        }
+    }
 }
 impl Workspace {
     fn button(&self, m: Msg, glyph: &'static str, cx: &Context<Self>) -> impl IntoElement {
@@ -63,21 +95,19 @@ impl Workspace {
             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
             .on_click(cx.listener(move |s, _, w, cx| s.action(m, w, cx)))
     }
-    fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, width: f32, cx: &Context<Self>) -> impl IntoElement {
         let mode = self.mode;
-        let line = cx.theme().border;
         let dim = cx.theme().muted_foreground;
-        let n = if mode == Explorer {
-            self.rows.len()
-        } else {
-            self.hits.len()
-        };
-        col()
+        let n = self.hits.len();
+        let panel = col()
             .flex_shrink_0()
             .h_full()
-            .w(px(if mode == Explorer { 236. } else { 326. }))
-            .border_r_1()
-            .border_color(line)
+            .w(px(width - 4.))
+            .bg(rgb(if self.light { 0xf6f7f9 } else { 0x17191d }));
+        if mode == Explorer {
+            return panel.child(self.explorer(cx));
+        }
+        panel
             .child(
                 row()
                     .h(px(37.))
@@ -86,23 +116,19 @@ impl Workspace {
                     .justify_between()
                     .child(
                         div()
+                            .flex_1()
+                            .truncate()
                             .pl_1()
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(self.t(mode).to_uppercase()),
                     )
-                    .child(if mode == Explorer {
-                        row()
-                            .child(self.button(New, "file-plus", cx))
-                            .child(self.button(Open, "folder-plus", cx))
-                    } else {
-                        row().child(self.button(Explorer, "x", cx))
-                    }),
+                    .child(self.button(Explorer, "x", cx)),
             )
             .when(filterable(mode), |d| {
                 d.child(div().px_2().pb_2().child(Input::new(&self.query)))
             })
-            .when(n == 0 && mode != Explorer, |d| {
+            .when(n == 0, |d| {
                 d.child(div().p_3().text_color(dim).child(self.t(if self.busy {
                     Loading
                 } else {
@@ -128,56 +154,17 @@ impl Workspace {
                                     .gap_1()
                                     .cursor_pointer()
                                     .hover(|d| d.bg(rgba(0x88888822)));
-                                if mode == Explorer {
-                                    let item = s.rows.get(i)?.clone();
-                                    let is_open = s.expanded.contains(&item.path);
-                                    let selected = s.current().is_some_and(|t| t.path == item.path);
-                                    let label = base(&item.path).to_string();
-                                    let dir = item.dir;
-                                    let p = item.path;
-                                    Some(
-                                        d.h(px(25.))
-                                            .pl(px(10. + item.depth as f32 * 15.))
-                                            .when(selected, |d| d.bg(rgb(bg)))
-                                            .when_else(
-                                                dir,
-                                                |d| {
-                                                    d.child(icon(if is_open {
-                                                        "chevron-down"
-                                                    } else {
-                                                        "chevron-right"
-                                                    }))
-                                                    .child(icon(if is_open {
-                                                        "folder-open"
-                                                    } else {
-                                                        "folder"
-                                                    }))
-                                                },
-                                                |d| d.child(div().w(px(14.))).child(file_icon(&p)),
-                                            )
-                                            .child(div().truncate().child(label))
-                                            .on_click(cx.listener(move |s, _, w, cx| {
-                                                if dir {
-                                                    if !s.expanded.remove(&p) {
-                                                        s.expanded.insert(p.clone());
-                                                    }
-                                                    s.rebuild();
-                                                } else {
-                                                    s.open(Hit::file(p.clone()), false, w, cx);
-                                                    s.persist(cx);
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                } else {
+                                {
                                     let h = s.hits.get(i)?;
-                                    let compact =
-                                        matches!(mode, Language | Commands | Changes | Branches);
+                                    let compact = matches!(
+                                        mode,
+                                        Language | Commands | Changes | Branches | Settings
+                                    );
                                     let desc = if compact {
                                         h.detail.clone()
                                     } else {
                                         let rel = relative_path(&h.path, &s.roots);
-                                        if matches!(mode, Files | Remove | Worktrees) {
+                                        if matches!(mode, Files | Remove | Worktrees | Favorites) {
                                             rel
                                         } else {
                                             format!("{}:{}  {}", rel, h.line + 1, h.detail)
@@ -203,6 +190,28 @@ impl Workspace {
                                                             .child(desc),
                                                     ),
                                             )
+                                            .when(mode == Favorites, |d| {
+                                                let path = h.path.clone();
+                                                let tip = s.t(Unstar);
+                                                d.child(
+                                                    row()
+                                                        .id(("unstar", i))
+                                                        .size(px(24.))
+                                                        .justify_center()
+                                                        .child(
+                                                            icon("star").text_color(rgb(0xf5ab48)),
+                                                        )
+                                                        .tooltip(move |w, cx| {
+                                                            Tooltip::new(tip).build(w, cx)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |s, _, w, cx| {
+                                                                cx.stop_propagation();
+                                                                s.tree_action(Unstar, &path, w, cx);
+                                                            },
+                                                        )),
+                                                )
+                                            })
                                             .on_click(
                                                 cx.listener(move |s, _, w, cx| s.choose(i, w, cx)),
                                             ),
@@ -359,7 +368,7 @@ impl Workspace {
     }
 }
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let line = cx.theme().border;
         let dim = cx.theme().muted_foreground;
         let root = self.root();
@@ -393,6 +402,15 @@ impl Render for Workspace {
         col()
             .size_full()
             .track_focus(&self.focus)
+            .on_drag_move::<sidebar::Resize>(cx.listener(
+                |s, e: &DragMoveEvent<sidebar::Resize>, w, cx| {
+                    s.resize_side(e.event.position.x, w, cx)
+                },
+            ))
+            .on_drop(cx.listener(|s, _: &sidebar::Resize, w, cx| {
+                s.resize_side(w.mouse_position().x, w, cx);
+                s.persist(cx)
+            }))
             .capture_key_down(cx.listener(Self::handle))
             .text_size(px(13.))
             .font_family(cx.theme().font_family.clone())
@@ -426,18 +444,27 @@ impl Render for Workspace {
                             .child(div().truncate().font_weight(FontWeight::MEDIUM).child(repo)),
                     )
                     .child(self.button(Files, "file-search", cx))
-                    .child(self.button(Symbols, "braces", cx))
-                    .child(self.button(Search, "search", cx))
                     .child(self.button(Terminal, "terminal", cx))
                     .child(self.button(Language, "languages", cx))
-                    .child(self.button(Commands, "settings-2", cx)),
+                    .child(self.button(Commands, "command", cx)),
             )
             .child(
                 row()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .when(self.sidebar, |d| d.child(self.sidebar(cx)))
+                    .child(self.rail(cx))
+                    .when(self.sidebar, |d| {
+                        d.child(
+                            self.sidebar(
+                                self.tree
+                                    .width
+                                    .min((f32::from(w.viewport_size().width) - 390.).max(180.)),
+                                cx,
+                            ),
+                        )
+                        .child(self.divider(cx))
+                    })
                     .child(col().h_full().flex_1().overflow_hidden().when_else(
                         main.is_some(),
                         |d| {

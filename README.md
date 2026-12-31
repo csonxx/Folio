@@ -21,6 +21,15 @@ On macOS, run `scripts/macos.sh` for an ad hoc signed app bundle and ZIP in `dis
 
 Try the sample by putting the cursor on `Balance` in the call to `service.Balance(...)`. Press F12 to list declarations. Select the method on Service, then use the Back button to return to the handler. Run **LSP definition** for a type-checked answer with gopls installed.
 
+## Explorer
+
+The left rail switches between Explorer, Search, Changes, Project symbols and Favorites. Click the active icon again to hide its panel. Drag the divider to resize it or double-click to restore 250 px. Use Settings at the bottom for language, appearance and compact folders.
+
+* Expand projects independently. Click a folder to make it the target for the new file and folder buttons. The third button adds another workspace folder.
+* Hover a row and click the star to pin it. Right-click for file actions, path copying and reveal in the system file manager. Right-click a project heading to remove the project from this workspace.
+* Drag a file or folder onto another folder to move it within the same filesystem. Save pending edits first. Folio rejects name collisions. Moving to the system trash requires confirmation.
+* Expand Outline below the tree to follow declarations in the current buffer. Click a symbol to jump and use Back to return.
+
 ## Keyboard
 
 Use Command on macOS and Control on Windows or Linux.

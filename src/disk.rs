@@ -15,6 +15,10 @@ pub struct Session {
     pub current: Option<PathBuf>,
     pub lang: usize,
     pub light: bool,
+    pub favorites: Vec<PathBuf>,
+    pub sidebar_width: Option<f32>,
+    pub compact: bool,
+    pub outline_open: bool,
 }
 pub fn persist(path: &Path, content: &[u8]) -> Result<()> {
     let dir = path.parent().unwrap();
@@ -254,5 +258,43 @@ fn git_with_spaces() -> Result<()> {
     assert_eq!(changes(&dir)[0].path.canonicalize()?, p);
     assert_eq!(git_choices(root, false)?.len(), 1);
     assert_eq!(git_choices(root, true)?.len(), 1);
+    Ok(())
+}
+
+pub fn move_exclusive(from: &Path, to: &Path) -> Result<()> {
+    ensure!(!to.starts_with(from), "Invalid destination");
+    #[cfg(unix)]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let (src, dst) = (wide(from), wide(to));
+        // SAFETY: both paths are NUL-terminated and live for the entire call.
+        if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(src.as_ptr(), dst.as_ptr()) }
+            == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+#[test]
+fn move_preserves_existing_files() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let a = tmp.path().join("旧.go");
+    let b = tmp.path().join("new.go");
+    fs::write(&a, "one")?;
+    fs::write(&b, "two")?;
+    assert!(move_exclusive(&a, &b).is_err());
+    assert_eq!(fs::read_to_string(&b)?, "two");
+    let dir = tmp.path().join("sub");
+    fs::create_dir(&dir)?;
+    move_exclusive(&a, &dir.join("one.go"))?;
+    assert_eq!(fs::read_to_string(dir.join("one.go"))?, "one");
+    assert!(move_exclusive(&dir, &dir.join("inner")).is_err());
     Ok(())
 }
