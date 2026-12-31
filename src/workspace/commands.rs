@@ -11,7 +11,41 @@ fn fuzzy(needle: &str, path: &str) -> Option<usize> {
     }
     Some(score + tail.len() / 4)
 }
+pub(super) fn bindings() -> Vec<(Msg, Keystroke, String)> {
+    let raw = fs::read(home().join("keys.json")).unwrap_or_default();
+    let map: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(&raw).unwrap_or_default();
+    let os = if cfg!(target_os = "macos") {
+        OperatingSystem::Mac
+    } else if cfg!(windows) {
+        OperatingSystem::Windows
+    } else {
+        OperatingSystem::Linux
+    };
+    map.into_iter()
+        .filter_map(|(name, key)| {
+            let cmd = SHORTCUTS.iter().find(|(m, _)| m.get(0) == name)?.0;
+            let stroke = Keystroke::parse_with_os(&key, os).ok()?;
+            if stroke.key.len() == 1
+                && !stroke.modifiers.platform
+                && !stroke.modifiers.control
+                && !stroke.modifiers.alt
+            {
+                return None;
+            }
+            Some((cmd, stroke, key))
+        })
+        .collect()
+}
 impl Workspace {
+    pub(super) fn shortcut(&self, cmd: Msg, key: &str) -> String {
+        self.bindings
+            .iter()
+            .find(|v| v.0 == cmd)
+            .map(|v| v.2.clone())
+            .unwrap_or_else(|| key_name(key))
+    }
+
     pub(super) fn cancel_query(&mut self) {
         self.seq += 1;
         self.cancelled
@@ -48,7 +82,7 @@ impl Workspace {
                         (label.to_lowercase().contains(&q) || m.get(0).to_lowercase().contains(&q))
                             .then(|| Hit {
                                 label: label.into(),
-                                detail: key_name(*k),
+                                detail: self.shortcut(*m, k),
                                 line: i,
                                 ..Default::default()
                             })
@@ -475,7 +509,7 @@ impl Workspace {
                                 {
                                     editor.update(cx, |e, cx| e.replace_ranges([edit], w, cx))
                                 }
-                                Ok(_) => s.info = s.t(Empty).into(),
+                                Ok(_) => s.info = s.t(Msg::Empty).into(),
                                 Err(e) => s.error(e),
                             }
                             cx.notify();
@@ -502,7 +536,7 @@ impl Workspace {
                         }
                     }
                     if let Some(t) = &self.shell {
-                        t.read(cx).focus.focus(w, cx);
+                        t.read(cx).focus.clone().focus(w, cx);
                         self.terminal_visible = true;
                     }
                 }
@@ -584,6 +618,12 @@ impl Workspace {
             if self.flush(cx) {
                 cx.quit()
             }
+        } else if let Some((command, _, _)) = self
+            .bindings
+            .iter()
+            .find(|(_, stroke, _)| stroke.key.eq_ignore_ascii_case(key) && stroke.modifiers == mods)
+        {
+            self.action(*command, w, cx);
         } else if primary && matches!(key, "=" | "-" | "+" | "0") {
             self.zoom = if key == "0" {
                 14.
@@ -593,8 +633,9 @@ impl Workspace {
             cx.notify()
         } else if primary && mods.shift && key == "p" {
             self.action(Commands, w, cx)
-        } else if let Some((cmd, _)) = SHORTCUTS.iter().find(|(_, k)| {
-            !k.is_empty()
+        } else if let Some((cmd, _)) = SHORTCUTS.iter().find(|(m, k)| {
+            !self.bindings.iter().any(|b| b.0 == *m)
+                && !k.is_empty()
                 && (*k == "F12" || *k == "⇧F12" || primary)
                 && k.starts_with('⇧') == mods.shift
                 && k.trim_start_matches('⇧').eq_ignore_ascii_case(key)

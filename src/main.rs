@@ -49,7 +49,7 @@ fn desktop(args: Vec<std::ffi::OsString>, smoke: bool) -> anyhow::Result<()> {
         .filter_map(|p| std::path::Path::new(p).canonicalize().ok())
         .collect::<Vec<_>>();
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             LanguageRegistry::singleton().register(

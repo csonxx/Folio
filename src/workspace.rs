@@ -145,6 +145,7 @@ pub struct Workspace {
     shell: Option<Entity<terminal::Shell>>,
     terminal_visible: bool,
     zoom: f32,
+    bindings: Vec<(Msg, Keystroke, String)>,
 }
 pub fn theme(light: bool, cx: &mut App) {
     UiTheme::change(
@@ -253,6 +254,7 @@ impl Workspace {
             shell: None,
             terminal_visible: false,
             zoom: 14.,
+            bindings: commands::bindings(),
         };
         cx.subscribe_in(&query, w, |this, _, ev: &InputEvent, w, cx| match ev {
             InputEvent::Change => this.filter(w, cx),
@@ -346,9 +348,8 @@ impl Workspace {
         w.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |s, cx| s.flush(cx)).unwrap_or(true)
         });
-        let weak = cx.weak_entity();
-        cx.on_app_quit(move |cx| {
-            let _ = weak.update(cx, |s, cx| s.flush(cx));
+        cx.on_app_quit(|s, cx| {
+            s.flush(cx);
             async {}
         })
         .detach();

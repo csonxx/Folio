@@ -65,3 +65,15 @@ python3 scripts/perf.py examples/ledger --million
 Build with `--no-default-features` to omit the desktop. Run `folio --mcp /absolute/project` as a local stdio server. Its only tool, `symbols`, takes a string `prefix` and returns relative paths with zero-based rows and byte columns. The client receives source signatures. Only connect a client you trust.
 
 The [design brief](docs/design.md) and [concept image](docs/concept.png) describe the initial visual direction.
+
+### Remap workspace commands
+
+Add a `keys.json` file beside `workspace.json` in your profile. Use the English command labels as keys and GPUI keystrokes as values. Restart after editing. For example, to move definition and reference navigation to familiar Mac shortcuts, use
+
+```json
+{
+  "Go to definition": "cmd-b",
+  "Possible references": "alt-f7",
+  "Explorer": "cmd-1"
+}
+```

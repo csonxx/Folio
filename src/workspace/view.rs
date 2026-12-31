@@ -41,14 +41,14 @@ fn file_icon(path: &Path) -> impl IntoElement {
     )
 }
 impl Workspace {
-    fn button(&self, m: Msg, glyph: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn button(&self, m: Msg, glyph: &'static str, cx: &Context<Self>) -> impl IntoElement {
         let tip = format!(
             "{}   {}",
             self.t(m),
             SHORTCUTS
                 .iter()
                 .find(|x| x.0 == m)
-                .map(|v| key_name(v.1))
+                .map(|v| self.shortcut(v.0, v.1))
                 .unwrap_or_default()
         );
         row()
@@ -62,7 +62,7 @@ impl Workspace {
             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
             .on_click(cx.listener(move |s, _, w, cx| s.action(m, w, cx)))
     }
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
         let mode = self.mode;
         let line = cx.theme().border;
         let dim = cx.theme().muted_foreground;
@@ -105,7 +105,7 @@ impl Workspace {
                 d.child(div().p_3().text_color(dim).child(self.t(if self.busy {
                     Loading
                 } else {
-                    Empty
+                    Msg::Empty
                 })))
             })
             .child(
@@ -216,7 +216,7 @@ impl Workspace {
                 .min_h_0(),
             )
     }
-    fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn welcome(&self, cx: &Context<Self>) -> impl IntoElement {
         let dim = cx.theme().muted_foreground;
         col().size_full().items_center().justify_center().child(
             col()
@@ -253,7 +253,7 @@ impl Workspace {
                             .hover(|d| d.bg(rgba(0x88888820)))
                             .child(icon(g))
                             .child(div().flex_1().child(self.t(m)))
-                            .child(div().text_color(dim).child(key_name(k)))
+                            .child(div().text_color(dim).child(self.shortcut(m, k)))
                             .on_click(cx.listener(move |s, _, w, cx| s.action(m, w, cx)))
                     }),
                 ),
@@ -295,7 +295,7 @@ impl Workspace {
                     ),
             )
     }
-    fn tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tabs(&self, cx: &Context<Self>) -> impl IntoElement {
         let line = cx.theme().border;
         row()
             .h(px(37.))
