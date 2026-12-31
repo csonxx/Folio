@@ -336,6 +336,8 @@ impl Workspace {
                                     .collect::<anyhow::Result<Vec<_>>>()
                             };
                             if mode == Files {
+                                #[cfg(windows)]
+                                let q = q.replace('/', "\\");
                                 let (q, line) = file_location(&q);
                                 let mut ranked = vec![];
                                 for p in paths.iter().flat_map(|ps| subtree(ps, scope.as_deref())) {

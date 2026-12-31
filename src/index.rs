@@ -351,6 +351,15 @@ pub fn stamp(p: &Path) -> Option<(i64, i64)> {
         m.len() as i64,
     ))
 }
+// Normalize only Windows paths. Backslashes are valid filename characters on Unix.
+fn db_path(relative: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(windows)]
+    if relative.contains('/') {
+        return relative.replace('/', "\\").into();
+    }
+    relative.into()
+}
+
 pub struct Index {
     conn: Connection,
     pub root: PathBuf,
@@ -401,7 +410,8 @@ impl Index {
             if size > 8 * 1024 * 1024 {
                 continue;
             }
-            let prev = old.remove(rel);
+            let rel = db_path(rel);
+            let prev = old.remove(rel.as_ref());
             if prev.is_some_and(|(_, t, l)| (t, l) == (mtime, size)) {
                 continue;
             }
@@ -507,7 +517,7 @@ impl Index {
         let prefix = match scope {
             Some(p) if p.starts_with(&self.root) && p != self.root => format!(
                 "{}{}",
-                p.strip_prefix(&self.root)?.display(),
+                db_path(&p.strip_prefix(&self.root)?.to_string_lossy()),
                 std::path::MAIN_SEPARATOR
             ),
             Some(p) if !self.root.starts_with(p) => return Ok(vec![]),
