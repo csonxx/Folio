@@ -14,6 +14,7 @@ fn col() -> Div {
 fn icon(name: &str) -> Svg {
     svg()
         .path(format!("icons/{name}.svg"))
+        .text_color(rgb(0x999da5))
         .size(px(15.))
         .flex_shrink_0()
 }
@@ -58,7 +59,7 @@ impl Workspace {
             .rounded(px(4.))
             .cursor_pointer()
             .hover(|d| d.bg(rgba(0x88888830)))
-            .child(icon(glyph))
+            .child(icon(glyph).text_color(cx.theme().foreground))
             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
             .on_click(cx.listener(move |s, _, w, cx| s.action(m, w, cx)))
     }
@@ -316,8 +317,6 @@ impl Workspace {
                             .px_3()
                             .flex_shrink_0()
                             .cursor_pointer()
-                            .border_r_1()
-                            .border_color(line)
                             .when_else(
                                 self.active == Some(i),
                                 |d| {
@@ -325,7 +324,11 @@ impl Workspace {
                                         .border_color(rgb(0xff5828))
                                         .bg(rgba(0x80808012))
                                 },
-                                |d| d.text_color(cx.theme().muted_foreground),
+                                |d| {
+                                    d.border_r_1()
+                                        .border_color(line)
+                                        .text_color(cx.theme().muted_foreground)
+                                },
                             )
                             .hover(|d| d.bg(rgba(0x88888820)))
                             .child(file_icon(&t.path))

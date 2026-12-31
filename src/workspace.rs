@@ -162,6 +162,18 @@ pub fn theme(light: bool, cx: &mut App) {
         t.background = rgb(if light { 0xfafafa } else { 0x101113 }).into();
         t.foreground = rgb(if light { 0x202124 } else { 0xe2e3e6 }).into();
         t.primary = rgb(0xff5729).into();
+        if !light {
+            let theme = Arc::make_mut(&mut t.highlight_theme);
+            theme.name = "Folio Graphite".into();
+            let syntax = &mut theme.style.syntax;
+            let color = |hex| {
+                serde_json::from_value(serde_json::json!({"color":Hsla::from(rgb(hex))})).ok()
+            };
+            syntax.keyword = color(0xff7966);
+            syntax.function = color(0xffcb72);
+            syntax.type_ = color(0x7dc1ff);
+            syntax.string = color(0x96dfb4);
+        }
     });
 }
 impl Workspace {
@@ -272,20 +284,33 @@ impl Workspace {
                     paths.insert(p);
                 }
                 for root in paths {
-                    let Ok(true) = this.update_in(cx, |s, w, cx| {
+                    let Ok(Some(start_watch)) = this.update_in(cx, |s, w, cx| {
                         s.check_disk(w, cx);
-                        s.roots.contains(&root)
+                        s.roots
+                            .contains(&root)
+                            .then(|| (!s.watchers.contains_key(&root)).then(|| s.events.clone()))
                     }) else {
                         continue;
                     };
                     let dir = root.clone();
-                    let paths = cx
+                    let (watcher, paths) = cx
                         .background_executor()
-                        .spawn(async move { Arc::new(files(&dir)) })
+                        .spawn(async move {
+                            // Subscribe before scanning so changes during the scan queue a refresh.
+                            let watcher = start_watch.map(|tx| Self::watch(&dir, tx));
+                            (watcher, Arc::new(files(&dir)))
+                        })
                         .await;
                     let Ok(true) = this.update_in(cx, |s, w, cx| {
                         if !s.roots.contains(&root) {
                             return false;
+                        }
+                        match watcher {
+                            Some(Ok(watcher)) => {
+                                s.watchers.insert(root.clone(), watcher);
+                            }
+                            Some(Err(e)) => s.error(e),
+                            None => {}
                         }
                         let snapshot =
                             s.snapshots.entry(root.clone()).or_insert_with(|| Snapshot {
@@ -388,12 +413,11 @@ impl Workspace {
         s.persist(cx);
         s
     }
-    fn add(&mut self, root: PathBuf) {
-        if !root.is_dir() || self.roots.contains(&root) {
-            return;
-        }
-        let tx = self.events.clone();
-        let dir = root.clone();
+    fn watch(
+        root: &Path,
+        tx: async_channel::Sender<PathBuf>,
+    ) -> notify::Result<notify::RecommendedWatcher> {
+        let dir = root.to_owned();
         let storage = home();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if let Ok(e) = event {
@@ -408,14 +432,13 @@ impl Workspace {
                 }
             }
         });
-        match watcher.and_then(|mut watcher| {
-            watcher.watch(&root, notify::RecursiveMode::Recursive)?;
-            Ok(watcher)
-        }) {
-            Ok(watcher) => {
-                self.watchers.insert(root.clone(), watcher);
-            }
-            Err(e) => self.error(e),
+        let mut watcher = watcher?;
+        watcher.watch(root, notify::RecursiveMode::Recursive)?;
+        Ok(watcher)
+    }
+    fn add(&mut self, root: PathBuf) {
+        if !root.is_dir() || self.roots.contains(&root) {
+            return;
         }
         self.expanded.insert(root.clone());
         self.roots.push(root.clone());
@@ -485,6 +508,16 @@ impl Workspace {
         self.active = Some(i);
         self.info.clear();
         self.preview = None;
+        let mut expanded = false;
+        for ancestor in self.tabs[i].path.ancestors().skip(1) {
+            if self.roots.contains(&ancestor.to_path_buf()) {
+                break;
+            }
+            expanded |= self.expanded.insert(ancestor.to_owned());
+        }
+        if expanded {
+            self.rebuild();
+        }
         let t = &self.tabs[i];
         t.editor.update(cx, |e, cx| e.focus(w, cx));
         w.set_window_title(&format!("{} — Folio", base(&t.path)));
@@ -527,7 +560,7 @@ impl Workspace {
                     .soft_wrap(false)
                     .default_value(value);
                 if lang != "text" {
-                    navigation::attach(&mut editor, self.roots.clone(), lang, weak, p.clone());
+                    navigation::attach(&mut editor, lang, weak, p.clone());
                 }
                 editor
             });

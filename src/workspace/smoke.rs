@@ -90,6 +90,37 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
             assert_eq!(fs::read_to_string(&path).unwrap(), "external");
             s.action(Discard, w, cx);
             assert_eq!(&*s.current().unwrap().editor.read(cx).value(), "external");
+            fs::write(
+                s.roots[0].join("added.go"),
+                "package sample\nfunc Added() {}\n",
+            )
+            .unwrap();
+        })
+        .unwrap();
+        for _ in 0..100 {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            if this
+                .update(cx, |s, _| {
+                    s.ready.contains(&s.roots[0])
+                        && s.rows.iter().any(|r| base(&r.path) == "added.go")
+                })
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+        this.update(cx, |s, cx| {
+            assert_eq!(s.watchers.len(), 1);
+            assert_eq!(
+                Index::open(&s.roots[0])
+                    .unwrap()
+                    .find("Added", true)
+                    .unwrap()
+                    .len(),
+                1
+            );
             println!("Folio native smoke OK · {:?}", launched.elapsed());
             cx.quit();
         })

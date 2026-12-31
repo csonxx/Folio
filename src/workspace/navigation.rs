@@ -6,12 +6,15 @@ use lsp_types::{Hover, HoverContents, LocationLink, MarkedString, Range};
 use std::rc::Rc;
 
 struct Local {
-    roots: Vec<PathBuf>,
+    owner: WeakEntity<Workspace>,
     lang: &'static str,
 }
 impl Local {
     fn candidates(&self, word: String, cx: &App) -> Task<anyhow::Result<Vec<Hit>>> {
-        let roots = self.roots.clone();
+        let Some(owner) = self.owner.upgrade() else {
+            return Task::ready(Ok(vec![]));
+        };
+        let roots = owner.read(cx).roots.clone();
         let lang = self.lang;
         cx.background_executor().spawn(async move {
             let mut hits = vec![];
@@ -99,12 +102,14 @@ impl DefinitionProvider for Local {
 }
 pub(super) fn attach(
     editor: &mut EditorState,
-    roots: Vec<PathBuf>,
     lang: &'static str,
     weak: WeakEntity<Workspace>,
     path: PathBuf,
 ) {
-    let provider = Rc::new(Local { roots, lang });
+    let provider = Rc::new(Local {
+        owner: weak.clone(),
+        lang,
+    });
     editor.lsp_mut().hover_provider = Some(provider.clone());
     editor.lsp_mut().definition_provider = Some(provider);
     editor.lsp_mut().show_document = Some(Rc::new(move |params, w, cx| {

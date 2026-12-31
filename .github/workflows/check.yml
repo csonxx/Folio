@@ -2,7 +2,8 @@ name: Desktop checks
 on: [push, pull_request]
 concurrency:
   group: desktop-${{ github.ref }}
-  cancel-in-progress: true
+  # Let main finish its release artifacts and populate the Rust cache.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:

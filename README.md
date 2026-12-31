@@ -2,7 +2,9 @@
 <h1 align="center">Folio</h1>
 <p align="center">A native code editor for reading across repositories.</p>
 
-Folio opens a workspace, keeps a local declaration index and lets you follow code without starting a language server. Use the keyboard to jump across projects, compare a file with Git or run a shell in the workspace. No account, model API or remote indexing service is required.
+Folio is built with Rust and GPUI. It keeps a local declaration index so you can follow code without starting a language server. Use the keyboard to jump across projects, compare a file with Git or run a shell in the workspace. No account, model API or remote indexing service is required.
+
+[Performance measurements](docs/performance.md) · [Desktop builds](https://github.com/csonxx/Folio/actions/workflows/check.yml) · [Go example](examples/ledger)
 
 ## First run
 
@@ -12,6 +14,8 @@ Use stable Rust 1.100 or newer. On macOS install Xcode and its Metal toolchain. 
 cargo build --release --locked
 target/release/folio examples/ledger examples/ledger/internal/httpapi/balance.go
 ```
+
+From a fresh window, press **⌘ Shift O** to open a project, **⌘ P** to find a file and **⌘ T** to look up a symbol.
 
 On macOS, run `scripts/macos.sh` for an ad hoc signed app bundle and ZIP in `dist/`. On Windows use `target\release\folio.exe`. Launch with any combination of files and folders, or add folders from the explorer. Folio remembers the workspace in your OS application data directory. Set `FOLIO_HOME` to use a different profile.
 
@@ -42,7 +46,7 @@ Use the language icon in the title bar to choose English (default), 简体中文
 * Go, Python, Dart, Rust, JavaScript, TypeScript and TSX have local parsing. Tree-sitter extracts declaration names, owners, positions and short signatures. SQLite stores them per workspace. Symbols use prefix matching. Files use fuzzy matching. Text search accepts literals or `re:` followed by a regular expression.
 * The local engine ranks Go methods using receiver and constructor hints. References are identifier matches in parsed source, including possible namesakes. Calls and imports are syntax-based views. Local results are candidates, not proof of a type relationship. Results from other files reflect their saved contents.
 * The three LSP commands request definitions, implementations or references from an installed server on PATH. Each request starts a fresh process and reaps it on completion or timeout. The first request can take several seconds. Open only trusted projects with these commands, a shell or Git branch switching.
-* Optional servers are `gopls`, `basedpyright-langserver`, `dart`, `rust-analyzer` and `typescript-language-server`. A server can decline an unsupported request.
+* Optional servers are `gopls`, `basedpyright-langserver`, `dart`, `rust-analyzer` and `typescript-language-server`. A server can decline an unsupported request. On macOS, apps started from Finder may have a different PATH. To use a server from your shell environment, run `dist/Folio.app/Contents/MacOS/Folio /path/to/project` from that shell.
 * The index follows ignore files and skips common output trees. Source files above 8 MiB are skipped for search and indexing. Files above 2 MiB open without syntax highlighting. Files above 16 MiB show a read-only prefix of 1 MiB. Text must be UTF-8.
 
 ## Editing and review

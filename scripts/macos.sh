@@ -11,6 +11,7 @@ for n in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/Folio.icns"
 cp target/release/folio "$app/Contents/MacOS/Folio"
+xcrun strip -x "$app/Contents/MacOS/Folio"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

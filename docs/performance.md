@@ -25,9 +25,25 @@ No rescan reparsed a source file in these runs. The lookup sample uses the first
 ## Window
 
 ```sh
-python3 scripts/desktop_perf.py
-python3 scripts/desktop_perf.py examples/ledger examples/ledger/internal/accounts/service.go
-python3 scripts/desktop_perf.py --million
+python3 scripts/desktop_perf.py --idle 10
+python3 scripts/desktop_perf.py --idle 10 examples/ledger examples/ledger/internal/accounts/service.go
+python3 scripts/desktop_perf.py --idle 10 --million
+python3 scripts/desktop_perf.py --idle 10 --million --ten
 ```
 
 The desktop probe starts a separate native process with a temporary workspace and measures launch to the first frame callback. Polling and process scheduling add overhead. It samples RSS with ps and takes its final reading two seconds after indexing. This is process resident memory, not private allocations or total system memory. It does not cover optional language servers. Run the probe on a graphical desktop with the default build features.
+
+### Folio 0.1.0 on Apple M4
+
+Single runs of the packaged arm64 binary with a fresh profile and no language server. The million-line cases open one file. The ten folders divide the same 1,000 files between them, with 100 files per folder. Idle CPU is the process CPU time delta over ten seconds as a percentage of one core. The short sampling interval and timer precision limit the accuracy of small values.
+
+| Workspace | First frame callback | Sampled peak RSS | RSS after indexing | Idle CPU |
+| --- | ---: | ---: | ---: | ---: |
+| Empty | 146 ms | 77.8 MiB | 77.8 MiB | 0.4% |
+| Ledger example | 136 ms | 82.8 MiB | 82.7 MiB | 0.3% |
+| 1M Go lines, one folder | 171 ms | 88.6 MiB | 88.6 MiB | 0.1% |
+| 1M Go lines, ten folders | 168 ms | 91.2 MiB | 91.2 MiB | 0.39% |
+
+The packaged CLI indexed the generated corpus in 2.112 s and rescanned it in 2 ms with zero files reparsed. The first frame precedes index completion. Earlier development builds ran under substantially different CPU load, so these samples cannot establish a speedup. To repeat the package tests add `--binary dist/Folio.app/Contents/MacOS/Folio` to either Python probe.
+
+This local package used Rust 1.98 with the DropGuard feature enabled for GPUI only and Xcode's strip utility before signing. The same source passed `cargo check --locked --all-targets` on stable Rust 1.101. Use the stable toolchain for a source build.
