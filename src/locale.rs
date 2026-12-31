@@ -22,6 +22,33 @@ macro_rules! messages {
     }
 }
 messages! {
+DiscardClose=>["Discard changes", "放弃修改", "放棄修改", "ละทิ้งการแก้ไข", "Отменить изменения", "Descartar cambios", "Abandonner les modifications", "Änderungen verwerfen"];
+NextMatch=>["Next result", "下一条", "下一筆", "ผลถัดไป", "Далее", "Siguiente", "Suivant", "Weiter"];
+PrevMatch=>["Previous result", "上一条", "上一筆", "ผลก่อนหน้า", "Назад", "Anterior", "Précédent", "Zurück"];
+
+Scratch=>["Untitled", "未命名", "未命名", "ไม่มีชื่อ", "Без имени", "Sin título", "Sans titre", "Unbenannt"];
+Recent=>["Recent files", "最近文件", "最近檔案", "ไฟล์ล่าสุด", "Недавние файлы", "Archivos recientes", "Fichiers récents", "Letzte Dateien"];
+Projects=>["Recent projects", "最近项目", "最近專案", "โครงการล่าสุด", "Недавние проекты", "Proyectos recientes", "Projets récents", "Letzte Projekte"];
+PinTab=>["Toggle pin", "固定或取消固定", "釘選或取消釘選", "ปักหมุดแท็บ", "Закрепить вкладку", "Fijar pestaña", "Épingler l’onglet", "Tab anheften"];
+History=>["Search history", "搜索历史", "搜尋歷史", "ประวัติการค้นหา", "История поиска", "Historial", "Historique", "Suchverlauf"];
+More=>["Load more", "加载更多", "載入更多", "โหลดเพิ่ม", "Показать ещё", "Cargar más", "Afficher plus", "Mehr laden"];
+Review=>["Preview replacements", "预览替换", "預覽取代", "ดูตัวอย่าง", "Просмотр замен", "Ver reemplazos", "Aperçu des remplacements", "Ersetzungen prüfen"];
+ApplyEdits=>["Apply replacements", "应用替换", "套用取代", "แทนที่", "Заменить", "Reemplazar", "Remplacer", "Ersetzen"];
+Replacement=>["Replace with", "替换为", "取代為", "แทนที่ด้วย", "Заменить на", "Reemplazar por", "Remplacer par", "Ersetzen durch"];
+CompleteWord=>["Complete identifier", "补全标识符", "補全識別字", "เติมคำ", "Дополнить слово", "Completar palabra", "Compléter le mot", "Wort ergänzen"];
+FormatFile=>["Format document", "格式化文档", "格式化文件", "จัดรูปแบบ", "Форматировать", "Formatear", "Formater", "Formatieren"];
+PrevPage=>["Previous page", "上一页", "上一頁", "ก่อนหน้า", "Назад", "Anterior", "Précédente", "Zurück"];
+NextPage=>["Next page", "下一页", "下一頁", "ถัดไป", "Далее", "Siguiente", "Suivante", "Weiter"];
+Possible=>["Possible definitions", "可能的定义", "可能的定義", "คำจำกัดความที่เป็นไปได้", "Возможные определения", "Definiciones posibles", "Définitions possibles", "Mögliche Definitionen"];
+StageFile=>["Stage file", "暂存文件", "暫存檔案", "เพิ่มไฟล์", "Индексировать файл", "Preparar archivo", "Indexer le fichier", "Datei vormerken"];
+UnstageFile=>["Unstage file", "取消暂存", "取消暫存", "ยกเลิก", "Убрать из индекса", "Despreparar archivo", "Désindexer le fichier", "Vormerkung aufheben"];
+StagedDiff=>["Staged diff", "暂存差异", "暫存差異", "การเปลี่ยนแปลง", "Изменения в индексе", "Cambios preparados", "Diff indexé", "Vorgemerkte Änderungen"];
+NewShell=>["New terminal", "新建终端", "新增終端機", "เทอร์มินัลใหม่", "Новый терминал", "Nueva terminal", "Nouveau terminal", "Neues Terminal"];
+NextShell=>["Next terminal", "切换终端", "切換終端機", "เทอร์มินัลถัดไป", "Следующий терминал", "Terminal siguiente", "Terminal suivant", "Nächstes Terminal"];
+Prefs=>["Open preferences", "打开偏好设置", "開啟偏好設定", "การตั้งค่า", "Настройки", "Preferencias", "Préférences", "Einstellungen"];
+Actions=>["External tools", "外部工具", "外部工具", "เครื่องมือภายนอก", "Внешние инструменты", "Herramientas externas", "Outils externes", "Externe Werkzeuge"];
+CycleTab=>["Recent tab", "切换最近标签", "切換最近標籤", "แท็บล่าสุด", "Последняя вкладка", "Pestaña reciente", "Onglet récent", "Letzter Tab"];
+
 SearchPanel=>["Search","搜索","搜尋","ค้นหา","Поиск","Buscar","Rechercher","Suche"];
 FileTab=>["Files","文件","檔案","ไฟล์","Файлы","Archivos","Fichiers","Dateien"];
 SymbolTab=>["Symbols","符号","符號","สัญลักษณ์","Символы","Símbolos","Symboles","Symbole"];

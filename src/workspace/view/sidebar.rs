@@ -311,7 +311,7 @@ impl Workspace {
             })
             .on_click(cx.listener({
                 let p = p.clone();
-                move |s, _, w, cx| {
+                move |s, event: &ClickEvent, w, cx| {
                     s.tree.edit = None;
                     if dir {
                         s.tree.target = Some(p.clone());
@@ -321,7 +321,26 @@ impl Workspace {
                         s.rescan(&p);
                         s.rebuild();
                     } else {
+                        let existing = s.tabs.iter().any(|t| t.path == p);
+                        let previous = s.transient.clone();
                         s.open(Hit::file(p.clone()), false, w, cx);
+                        if s.current().is_some_and(|t| t.path == p) {
+                            if !existing {
+                                if let Some(i) = s.tabs.iter().position(|t| {
+                                    Some(&t.path) == previous.as_ref()
+                                        && !t.dirty
+                                        && !t.conflict
+                                        && !s.pins.contains(&t.path)
+                                        && s.secondary.as_ref() != Some(&t.path)
+                                }) {
+                                    s.close(i, w, cx)
+                                }
+                                s.transient = Some(p.clone());
+                            }
+                            if event.click_count() >= 2 {
+                                s.transient = None
+                            }
+                        }
                         s.persist(cx);
                     }
                     cx.notify();

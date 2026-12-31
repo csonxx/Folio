@@ -52,25 +52,34 @@ Use the language icon in the title bar to choose English (default), 简体中文
 
 ## Searching a workspace
 
-The Search panel has three tabs. Click a tab to keep the current query as you switch modes.
+Search has three tabs. Files and Symbols use a wide picker with a five-line preview. Text stays in the sidebar. Click a tab to keep the current query as you switch modes.
 
 - Open **Files** with ⌘ P and type a partial filename. Include a slash to match a path. Append a line number such as `main.go:42`. Use ↑ or ↓ to move through results and Enter to jump.
-- Open **Symbols** with ⌘ T and enter a declaration prefix. Toggle **Functions** to limit matches to functions and methods. Results show a file and line. Hover to see the full path and signature.
+- Open **Symbols** with ⌘ T and enter a declaration prefix. Toggle **Functions** to limit matches to functions and methods. Results show a file and line. Try `Server.New` or `drama/New` to narrow by owner or directory. Hover to see the full path and signature.
 - Open **Text** with ⌘ Shift F. The second field takes comma-separated globs such as `*.go, !**/*_test.go`. Toggle **Aa** for case, **‘ab’** for whole words and `.*` for regex. The legacy `re:` prefix enables case-sensitive regex. Use ⌘ F to search the current file and ⌘ Option F on Mac or Ctrl H elsewhere for replacement.
-- The scope switch starts at the active Git checkout or Go module. Click it to include all open projects. Without an active project the search spans the workspace. Text search shows one entry per matching line, up to 500. Possible references and file results also stop at 500. Symbol results stop at 300.
+- The scope switch starts at the active Git checkout or Go module. Click it to include all open projects. Without an active project the search spans the workspace. The first page shows up to 500 results. Choose **Load more** to raise the limit. Text has one entry per matching line. Results use live edits from loaded buffers. F3 and Shift F3 step through text or reference hits. The clock opens in-memory search history.
 - When a folder contains multiple top-level Git repositories, Changes aggregates their status. To reduce duplicate results, the scan skips top-level linked worktrees and the collection folders `output`, `outputs`, `backups`, `.worktrees` and `*-worktrees`. Open a skipped project directly to include it. Add project-specific exclusions to `.folioignore` using Git ignore syntax.
+
+For workspace replacement, enter the new text in the third field, then click the replacement icon. Review the unified diff. **Apply replacements** edits buffers so you can undo or save them individually. The replacement is literal even for regex searches. Load all results before previewing. Previews accept files up to 16 MiB each and 64 MiB of combined input and output.
 
 ## Navigation
 
-* Go, Python, Dart, Rust, JavaScript, TypeScript and TSX have local parsing. Tree-sitter extracts declaration names, owners, positions and short signatures. SQLite stores them per workspace. Symbols use prefix matching. Files use fuzzy matching. Text search accepts literals or `re:` followed by a regular expression.
+* Go, Python, Dart, Rust, JavaScript, TypeScript and TSX have local parsing. JSON, TOML and YAML keys appear in the outline and symbol index. Tree-sitter extracts declaration names, owners, positions and short signatures. SQLite stores them per workspace. Symbols use prefix matching. Files use fuzzy matching. Text search accepts literals or `re:` followed by a regular expression.
 * On startup the desktop restores tab paths, loads the active buffer and lists only expanded directories. Opening another tab loads its contents. Closing it releases its editor. Opening a source file warms its declarations on disk. Go also warms up to four files from each of eight directly imported local packages, with a combined 1 MiB limit for imports.
 * Files lists paths on demand. Text reads files on demand. Neither builds a project index. Entering a symbol prefix or requesting references starts an incremental index for the selected scope. Committed batches become searchable during indexing. Closing the search panel cancels pending work while retaining committed data. The CLI --index command still indexes the whole selected folder.
-* A contentless SQLite FTS5 index narrows reference candidates before syntax checks. Local Go selectors can follow module imports and aliases on disk before indexing finishes. Methods use receiver and constructor hints. References are identifier matches in parsed source, including possible namesakes. Calls and imports are syntax-based views. Local results are candidates, not proof of a type relationship. Results from other files reflect their saved contents.
+* A contentless SQLite FTS5 index narrows reference candidates before syntax checks. Local Go selectors can follow module imports and aliases on disk before indexing finishes. Methods use receiver and constructor hints. References are identifier matches in parsed source, including possible namesakes. Calls and imports are syntax-based views. Local results are candidates, not proof of a type relationship. F12 opens a candidate picker for uncertain targets. Local imports include simple Python aliases, relative modules and Dart package imports within the current package. No dependency resolver runs in the background. Hover and direct import lookups may use saved contents.
 * The three LSP commands request definitions, implementations or references from an installed server on PATH. Each request starts a fresh process and reaps it on completion or timeout. The first request can take several seconds. Open only trusted projects with these commands, a shell or Git branch switching.
 * Optional servers are `gopls`, `basedpyright-langserver`, `dart`, `rust-analyzer` and `typescript-language-server`. A server can decline an unsupported request. On macOS, apps started from Finder may have a different PATH. To use a server from your shell environment, run `dist/Folio.app/Contents/MacOS/Folio /path/to/project` from that shell.
-* The index follows ignore files and skips common output trees. Source files above 8 MiB are skipped for search and indexing. JavaScript bundles with lines longer than 32 KiB stay available to text search and are skipped by declaration and reference indexing. Files above 2 MiB open without syntax highlighting. Files above 16 MiB show a read-only prefix of 1 MiB. Text must be UTF-8.
+* The index follows ignore files and skips common output trees. Files above 8 MiB stream through text search and are skipped for declaration and reference indexing. JavaScript bundles with lines longer than 32 KiB stay available to text search and are skipped by declaration and reference indexing. Files above 2 MiB open without syntax highlighting. Files above 16 MiB open in read-only 128 KiB pages. Use the breadcrumb arrows to page, or jump from a search result. Lines and columns in the editor are page-relative. Save a copy copies the entire file. Search uses overlapping chunks on lines longer than 1 MiB. Very long or anchored regular expressions across chunk boundaries may miss or misidentify a match. Text must be UTF-8.
 
 ## Editing and review
+
+- ⌘ N creates a scratch tab. Save prompts for a destination. Closing a modified tab offers to save or discard changes. Unsaved drafts are stored outside the project.
+- Click a file in Explorer to preview, double click to keep it, or bookmark the active tab to pin it. Drag tabs to reorder. Ctrl Tab switches to the previous open tab. **Recent files** and **Recent projects** are available in Commands.
+- Up to 16 live editors are retained by default. Inactive clean buffers can be unloaded and reopened at their saved cursor. This releases their undo history. Modified, conflicted, pinned and split buffers can exceed the target.
+- Ctrl Space completes identifiers from open buffers of the same language. Use ⌘ / to toggle comments, Option ↑ or ↓ to move lines, Shift Option ↑ or ↓ to copy lines, and ⌘ Shift K to delete a line. The system input switcher may intercept Ctrl Space.
+- **Stage file** and **Unstage file** affect the active saved file. **Staged diff** shows its staged changes. Terminal controls create, cycle and close individual sessions.
+
 
 Open two tabs to split. Select **Changes** to list Git changes, then **File diff** for a comparison of the saved file against HEAD. **Restore current change from HEAD** applies the change under the cursor to the buffer only. Undo or review before saving. **Line history**, **Switch branch** and **Open Git worktree** use the system Git installation. The terminal runs your shell in the selected folder. Hiding the terminal leaves the process running. Use **Close terminal** to end it.
 
@@ -90,6 +99,22 @@ python3 scripts/perf.py examples/ledger --million
 Build with `--no-default-features` to omit the desktop. Run `folio --mcp /absolute/project` as a local stdio server. Its only tool, `symbols`, takes a string `prefix` and returns relative paths with zero-based rows and byte columns. The client receives source signatures. Only connect a client you trust.
 
 The [design brief](docs/design.md) and [concept image](docs/concept.png) describe the initial visual direction.
+
+### Preferences and external tools
+
+Choose **Open preferences** in Settings. The local JSON profile includes `live_tabs`, `wrap`, `line_numbers`, `indent_guides`, `format_on_save`, `formatters` and `tools`. Save the preferences file and reopen buffers for editor display changes. Zoom persists independently. The optional user-defined tool mechanism uses processes, with no plugins loaded from workspace directories.
+
+For example, add a command under `tools` and run it from **External tools** in the command palette.
+
+```json
+{
+  "tools": {
+    "Count words": ["/usr/bin/wc", "-w"]
+  }
+}
+```
+
+The executable receives the active text on standard input, the file path in `FOLIO_FILE` and the containing directory as its working directory. Output opens in a read-only pane. Only configure trusted commands. They run with your user permissions. Formatters use the same argument-array convention and replace the buffer on success. Go, Rust, Python and Dart use installed gofmt, rustfmt, Ruff and dart respectively. JSON formatting is built in. Format on save is opt-in for configured formatters. Commands have a 15-second time limit.
 
 ### Remap workspace commands
 

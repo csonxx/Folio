@@ -13,6 +13,7 @@ use tree_sitter::{Language, Node, Parser};
 
 #[path = "index/go.rs"]
 mod go;
+mod imports;
 
 pub static DATA_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 pub fn home() -> PathBuf {
@@ -54,6 +55,9 @@ pub fn grammar(lang: &str) -> Option<Language> {
     Some(
         match lang {
             "go" => tree_sitter_go::LANGUAGE,
+            "json" => tree_sitter_json::LANGUAGE,
+            "toml" => tree_sitter_toml_ng::LANGUAGE,
+            "yaml" => tree_sitter_yaml::LANGUAGE,
             "python" => tree_sitter_python::LANGUAGE,
             "rust" => tree_sitter_rust::LANGUAGE,
             "dart" => tree_sitter_dart::LANGUAGE,
@@ -200,12 +204,29 @@ pub fn symbols(path: &Path, s: &str) -> Vec<Hit> {
         .map(|(h, _)| h)
         .collect()
 }
-fn declarations(lang: &str, path: &Path, s: &str) -> Vec<(Hit, bool)> {
+pub fn declarations(lang: &str, path: &Path, s: &str) -> Vec<(Hit, bool)> {
     let mut out = vec![];
     if let Some(t) = parse(lang, s) {
         walk(t.root_node(), |n| {
-            if let Some(id) = decl(n) {
-                let name = text(id, s);
+            let data = matches!(lang, "json" | "yaml" | "toml");
+            let id = if data {
+                match n.kind() {
+                    "pair"
+                    | "block_mapping_pair"
+                    | "flow_pair"
+                    | "table"
+                    | "table_array_element" => field(n, "key").or_else(|| n.named_child(0)),
+                    _ => None,
+                }
+            } else {
+                decl(n)
+            };
+            if let Some(id) = id {
+                let name = if data {
+                    text(id, s).trim_matches(['"', '\''])
+                } else {
+                    text(id, s)
+                };
                 if name.is_empty() || name.len() > 200 {
                     return;
                 }
@@ -659,6 +680,17 @@ impl Index {
         scope: Option<&Path>,
         functions: bool,
     ) -> Result<Vec<Hit>> {
+        self.lookup_limit(q, exact, scope, functions, 300, "")
+    }
+    pub fn lookup_limit(
+        &self,
+        q: &str,
+        exact: bool,
+        scope: Option<&Path>,
+        functions: bool,
+        max: usize,
+        owner: &str,
+    ) -> Result<Vec<Hit>> {
         let prefix = match scope {
             Some(p) if p.starts_with(&self.root) && p != self.root => format!(
                 "{}{}",
@@ -676,10 +708,11 @@ impl Index {
         let limit = if exact {
             ""
         } else {
-            "ORDER BY name COLLATE NOCASE LIMIT 300"
+            &format!("ORDER BY name COLLATE NOCASE LIMIT {max}")
         };
         let sql = format!(
-            "SELECT path,name,line,col,detail FROM defs JOIN files ON files.id=defs.file WHERE {filter} AND (?3=0 OR callable=1) AND (?2='' OR substr(path,1,length(?2))=?2) {limit}"
+            "SELECT path,name,line,col,detail FROM defs JOIN files ON files.id=defs.file WHERE {filter} AND (?3=0 OR callable=1)
+             AND (?4='' OR lower(substr(detail,1,length(?4)+3))=?4||' · ' OR instr('/'||lower(replace(path,char(92),'/')),'/'||?4||'/')>0) AND (?2='' OR substr(path,1,length(?2))=?2) {limit}"
         );
         let arg = if exact {
             q.to_string()
@@ -694,7 +727,7 @@ impl Index {
         Ok(self
             .conn
             .prepare_cached(&sql)?
-            .query_map(params![arg, prefix, functions], |r| {
+            .query_map(params![arg, prefix, functions, owner], |r| {
                 Ok(Hit {
                     path: self.root.join(r.get::<_, String>(0)?),
                     label: r.get(1)?,
@@ -755,6 +788,20 @@ fn receiver_type(src: &str, recv: &str) -> Option<String> {
     .ok()?;
     re.captures_iter(src).last().map(|c| c[1].to_string())
 }
+pub fn confident(path: &Path, src: &str, at: usize, h: &Hit) -> bool {
+    let (_, start) = word(src, at);
+    let selector = src[..start].trim_end().ends_with('.');
+    if !selector && h.path == path {
+        return true;
+    }
+    if language(path) == "go" {
+        if selector {
+            return go::matches_import(path, src, start, &h.path);
+        }
+        return h.path.parent() == path.parent() && !h.detail.contains(" · ");
+    }
+    false
+}
 pub fn definitions(path: &Path, src: &str, at: usize, indices: &[Index]) -> Result<Vec<Hit>> {
     resolve_definition(path, src, at, indices, None)
 }
@@ -781,6 +828,11 @@ pub fn resolve_definition(
         .filter(|r| path.starts_with(r))
         .max_by_key(|r| r.components().count())
         .map(|root| project(path, root));
+    if let Some(root) = scope.as_deref()
+        && let Some(hits) = imports::direct(root, path, src, start, name)
+    {
+        return Ok(hits);
+    }
     let mut hits = symbols(path, src)
         .into_iter()
         .filter(|h| h.label == name)
@@ -865,18 +917,7 @@ pub fn search(
 }
 
 impl SearchOptions {
-    pub fn stream(
-        self,
-        paths: Vec<&Path>,
-        query: &str,
-        refs: bool,
-        cancel: &std::sync::atomic::AtomicBool,
-        mut emit: impl FnMut(Vec<Hit>),
-    ) -> Result<()> {
-        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-        if query.is_empty() || cancel.load(Relaxed) {
-            return Ok(());
-        }
+    pub fn pattern(self, query: &str, refs: bool) -> Result<regex::Regex> {
         let expr = if refs {
             None
         } else {
@@ -890,9 +931,37 @@ impl SearchOptions {
         if self.whole && !refs {
             pattern = format!(r"\b(?:{pattern})\b");
         }
-        let re = regex::RegexBuilder::new(&pattern)
+        Ok(regex::RegexBuilder::new(&pattern)
+            .multi_line(true)
             .case_insensitive(!refs && !self.sensitive && !query.starts_with("re:"))
-            .build()?;
+            .build()?)
+    }
+    #[cfg(test)]
+    pub fn stream(
+        self,
+        paths: Vec<&Path>,
+        query: &str,
+        refs: bool,
+        cancel: &AtomicBool,
+        emit: impl FnMut(Vec<Hit>),
+    ) -> Result<()> {
+        self.search_buffers(paths, query, refs, cancel, &HashMap::new(), 500, emit)
+    }
+    pub fn search_buffers(
+        self,
+        paths: Vec<&Path>,
+        query: &str,
+        refs: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+        buffers: &HashMap<PathBuf, String>,
+        limit: usize,
+        mut emit: impl FnMut(Vec<Hit>),
+    ) -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        if query.is_empty() || cancel.load(Relaxed) {
+            return Ok(());
+        }
+        let re = self.pattern(query, refs)?;
         let next = AtomicUsize::new(0);
         let count = AtomicUsize::new(0);
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
@@ -902,26 +971,39 @@ impl SearchOptions {
                 let (next, count, paths) = (&next, &count, &paths);
                 let re = re.clone();
                 scope.spawn(move || {
-                    while !cancel.load(Relaxed) && count.load(Relaxed) < 500 {
+                    while !cancel.load(Relaxed) && count.load(Relaxed) < limit {
                         let Some(&path) = paths.get(next.fetch_add(1, Relaxed)) else {
                             break;
                         };
-                        if !fs::metadata(path).is_ok_and(|m| m.len() <= 8 * 1024 * 1024) {
-                            continue;
-                        }
-                        let Ok(s) = fs::read_to_string(path) else {
-                            continue;
+                        let owned;
+                        let mut out = if !buffers.contains_key(path)
+                            && fs::metadata(path).is_ok_and(|m| m.len() > 8 * 1024 * 1024)
+                        {
+                            if refs {
+                                continue;
+                            }
+                            large_matches(path, &re, limit, cancel).unwrap_or_default()
+                        } else {
+                            let s = if let Some(s) = buffers.get(path) {
+                                s.as_str()
+                            } else {
+                                let Ok(body) = fs::read_to_string(path) else {
+                                    continue;
+                                };
+                                owned = body;
+                                &owned
+                            };
+                            if s.contains('\0') || !re.is_match(s) || (refs && bundled(path, s)) {
+                                continue;
+                            }
+                            match_file(path, s, &re, query, refs, limit)
                         };
-                        if s.contains('\0') || !re.is_match(&s) || (refs && bundled(path, &s)) {
-                            continue;
-                        }
-                        let mut out = match_file(path, &s, &re, query, refs);
                         if !out.is_empty() {
                             let used = count.fetch_add(out.len(), Relaxed);
-                            if used >= 500 {
+                            if used >= limit {
                                 break;
                             }
-                            out.truncate(500 - used);
+                            out.truncate(limit - used);
                             if tx.send(out).is_err() {
                                 break;
                             }
@@ -946,12 +1028,71 @@ impl SearchOptions {
         Ok(())
     }
 }
-fn match_file(path: &Path, s: &str, re: &regex::Regex, query: &str, refs: bool) -> Vec<Hit> {
+// Stream large text. Bound memory even on a minified single line.
+fn large_matches(
+    path: &Path,
+    re: &regex::Regex,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<Hit>> {
+    use std::io::{BufRead, BufReader, Read};
+    let mut file = BufReader::with_capacity(128 * 1024, fs::File::open(path)?);
+    let mut buf = vec![];
+    let mut out = vec![];
+    let (mut line, mut offset, mut matched) = (0, 0, false);
+    while !cancel.load(Relaxed) && out.len() < limit {
+        let n = (&mut file).take(1024 * 1024).read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if buf.contains(&0) {
+            return Ok(vec![]);
+        }
+        let end = buf.last() == Some(&b'\n');
+        let text = match std::str::from_utf8(&buf) {
+            Ok(s) => s,
+            Err(e) if e.error_len().is_none() => std::str::from_utf8(&buf[..e.valid_up_to()])?,
+            Err(_) => return Ok(vec![]),
+        };
+        let body = text.trim_end_matches(['\r', '\n']);
+        if !matched && let Some(m) = re.find(body) {
+            let start = body.ceil_char_boundary(m.start().saturating_sub(55));
+            out.push(Hit {
+                path: path.into(),
+                line,
+                col: offset + m.start(),
+                label: body[start..].trim().chars().take(150).collect(),
+                detail: String::new(),
+            });
+            matched = true;
+        }
+        if end {
+            line += 1;
+            matched = false;
+            offset = 0;
+            buf.clear()
+        } else {
+            let drop = text.floor_char_boundary(text.len().saturating_sub(8192));
+            offset += drop;
+            buf.drain(..drop);
+        }
+    }
+    Ok(out)
+}
+
+fn match_file(
+    path: &Path,
+    s: &str,
+    re: &regex::Regex,
+    query: &str,
+    refs: bool,
+    limit: usize,
+) -> Vec<Hit> {
     let mut out = vec![];
     if refs {
         if let Some(t) = parse(language(path), s) {
             walk(t.root_node(), |n| {
-                if out.len() >= 500 || !ident(n) || text(n, s) != query {
+                if out.len() >= limit || !ident(n) || text(n, s) != query {
                     return;
                 }
                 if n.parent().and_then(decl) == Some(n) {
@@ -994,7 +1135,7 @@ fn match_file(path: &Path, s: &str, re: &regex::Regex, query: &str, refs: bool) 
                     label: body[start..].trim().chars().take(150).collect(),
                     detail: String::new(),
                 });
-                if out.len() >= 500 {
+                if out.len() >= limit {
                     break;
                 }
             }
@@ -1203,6 +1344,43 @@ mod workspace_tests {
     }
 
     #[test]
+    fn data_keys_and_streaming_overlays() -> Result<()> {
+        for (file, text) in [
+            ("a.json", "{\"budget\": 1}"),
+            ("a.yaml", "budget: 1\n"),
+            ("a.toml", "budget = 1\n"),
+        ] {
+            let hits = symbols(Path::new(file), text);
+            assert!(hits.iter().any(|h| h.label == "budget"), "{file} {hits:?}");
+        }
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let a = dir.join("a.go");
+        let b = dir.join("big.log");
+        fs::write(&a, "old line")?;
+        let mut bytes = "123456789\n".repeat(1000000);
+        bytes.push_str("tail match\n");
+        fs::write(&b, bytes)?;
+        let buffers = HashMap::from([(a.clone(), "match in buffer\nmatch twice".into())]);
+        let mut rows = vec![];
+        SearchOptions::default().search_buffers(
+            vec![&a, &b],
+            "match",
+            false,
+            &AtomicBool::new(false),
+            &buffers,
+            500,
+            |batch| rows.extend(batch),
+        )?;
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter()
+                .any(|h| h.path == b && h.line == 1000000 && h.col == 5)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn opening_a_file_only_warms_direct_local_imports() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
@@ -1270,6 +1448,11 @@ mod workspace_tests {
             "const RunTS = () => 42;\nconst RunConstant = 1;",
         )?;
         idx.sync(&files(root))?;
+        assert_eq!(
+            idx.lookup_limit("Run", false, None, true, 5, "runtype")?
+                .len(),
+            1
+        );
         let funcs = idx.lookup("Run", false, None, true)?;
         assert_eq!(
             funcs.iter().map(|h| h.label.as_str()).collect::<Vec<_>>(),

@@ -140,6 +140,15 @@ pub(super) fn direct_files(root: &Path, path: &Path) -> Vec<PathBuf> {
     files
 }
 
+pub(super) fn matches_import(path: &Path, src: &str, start: usize, target: &Path) -> bool {
+    let Some(tree) = parse("go", src) else {
+        return false;
+    };
+    let Some((recv, _)) = qualifier(&tree, src, start) else {
+        return false;
+    };
+    package_dir(path, src, &tree, recv).is_some_and(|d| target.parent() == Some(d.as_path()))
+}
 pub(super) fn resolve(
     path: &Path,
     src: &str,

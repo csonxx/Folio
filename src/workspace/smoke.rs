@@ -146,7 +146,7 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
             s.action(Save, w, cx);
             assert!(s.current().unwrap().conflict);
             assert_eq!(fs::read_to_string(&path).unwrap(), "external");
-            s.action(Discard, w, cx);
+            s.discard(s.active.unwrap(), false, w, cx);
             assert_eq!(&*s.current().unwrap().editor().read(cx).value(), "external");
             fs::write(
                 s.roots[0].join("added.go"),
@@ -216,7 +216,150 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
             })
             .unwrap();
         }
+        this.update_in(cx, |s, w, cx| {
+            s.action(Explorer, w, cx);
+            let p = s.roots[0].join("added.go");
+            s.open(Hit::file(p), false, w, cx);
+            s.current()
+                .unwrap()
+                .editor()
+                .update(cx, |e, cx| e.insert("UnsavedNeedle\n", w, cx));
+        })
+        .unwrap();
+        cx.background_executor()
+            .timer(Duration::from_millis(140))
+            .await;
+        this.update_in(cx, |s, w, cx| {
+            s.action(Search, w, cx);
+            s.query
+                .update(cx, |e, cx| e.set_value("UnsavedNeedle", w, cx));
+            s.replacement
+                .update(cx, |e, cx| e.set_value("Reviewed", w, cx));
+            s.filter(w, cx);
+        })
+        .unwrap();
+        for _ in 0..100 {
+            cx.background_executor()
+                .timer(Duration::from_millis(40))
+                .await;
+            if this
+                .update(cx, |s, _| !s.busy && !s.hits.is_empty())
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+        this.update_in(cx, |s, w, cx| {
+            assert_eq!(s.hits.len(), 1, "{}", s.info);
+            s.action(Review, w, cx)
+        })
+        .unwrap();
+        for _ in 0..100 {
+            cx.background_executor()
+                .timer(Duration::from_millis(40))
+                .await;
+            if this.update(cx, |s, _| s.mode == Review).unwrap_or(false) {
+                break;
+            }
+        }
+        this.update_in(cx, |s, w, cx| {
+            assert_eq!(s.mode, Review, "{}", s.info);
+            s.action(ApplyEdits, w, cx);
+            let t = s.current().unwrap();
+            assert!(t.dirty && t.body(cx).contains("Reviewed"));
+            assert!(!fs::read_to_string(&t.path).unwrap().contains("Reviewed"));
+            let keep = t.path.clone();
+            s.action(PinTab, w, cx);
+            assert!(s.pins.contains(&keep));
+            s.action(New, w, cx);
+            assert!(disk::scratch(&s.current().unwrap().path));
+            s.close(s.active.unwrap(), w, cx);
+            s.prefs.live_tabs = 3;
+            for n in 0..10 {
+                let p = s.roots[0].join(format!("file-{n}.txt"));
+                fs::write(&p, "fixture").unwrap();
+                s.open(Hit::file(p), false, w, cx);
+            }
+            assert_eq!(s.tabs.iter().filter(|t| t.editor.is_some()).count(), 3);
+            assert!(
+                s.tabs
+                    .iter()
+                    .any(|t| t.path == keep && t.dirty && t.editor.is_some())
+            );
+            let i = s.tabs.iter().position(|t| t.saved.is_some()).unwrap();
+            s.select(i, w, cx);
+            assert_eq!(s.active, Some(i));
+        })
+        .unwrap();
+        this.update_in(cx, |s, w, cx| {
+            let temp = s.roots[0].join("scratch.txt");
+            fs::write(&temp, "").unwrap();
+            s.open(Hit::file(temp), false, w, cx);
+            s.current()
+                .unwrap()
+                .editor()
+                .update(cx, |e, cx| e.insert("WorkspaceReader Works", w, cx));
+            s.current().unwrap().editor().update(cx, |e, cx| {
+                e.set_cursor_position(Position::new(0, 21), w, cx)
+            });
+            s.action(CompleteWord, w, cx);
+            assert_eq!(s.hits[0].label, "WorkspaceReader");
+            s.choose(0, w, cx);
+            assert_eq!(
+                s.current().unwrap().body(cx),
+                "WorkspaceReader WorkspaceReader"
+            );
+            let p = s.roots[0].join("log.txt");
+            let mut data = "row\n".repeat(4300000);
+            data.push_str("folio_tail_marker\n");
+            fs::write(&p, data).unwrap();
+            s.open(
+                Hit {
+                    path: p,
+                    line: 4300000,
+                    ..Default::default()
+                },
+                true,
+                w,
+                cx,
+            );
+            assert!(s.current().unwrap().large);
+        })
+        .unwrap();
+        for _ in 0..120 {
+            cx.background_executor()
+                .timer(Duration::from_millis(30))
+                .await;
+            if this
+                .update(cx, |s, _| s.current().is_some_and(|t| t.offset > 0))
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+        this.update_in(cx, |s, w, cx| {
+            let t = s.current().unwrap();
+            assert!(t.body(cx).contains("folio_tail_marker"), "{}", s.info);
+            assert!(!t.dirty);
+            let p = s.roots[0].join("sample.json");
+            fs::write(&p, r#"{"id":12}"#).unwrap();
+            s.open(Hit::file(p), false, w, cx);
+            s.action(FormatFile, w, cx);
+        })
+        .unwrap();
+        for _ in 0..60 {
+            cx.background_executor()
+                .timer(Duration::from_millis(30))
+                .await;
+            if this
+                .update(cx, |s, _| s.current().is_some_and(|t| t.dirty))
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
         this.update(cx, |s, cx| {
+            assert!(s.current().unwrap().body(cx).contains("\"id\": 12"));
             assert_eq!(s.watchers.len(), 1);
             assert_eq!(
                 Index::open(&s.roots[0])

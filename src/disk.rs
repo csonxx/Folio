@@ -10,6 +10,10 @@ use std::{
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
+    pub recent: Vec<PathBuf>,
+    pub projects: Vec<PathBuf>,
+    pub pins: Vec<PathBuf>,
+    pub zoom: Option<f32>,
     pub roots: Vec<PathBuf>,
     pub tabs: Vec<Hit>,
     pub current: Option<PathBuf>,
@@ -62,12 +66,8 @@ pub fn read(p: &Path) -> Result<(String, bool)> {
     ensure!(f.metadata()?.is_file(), "Not a file");
     let large = f.metadata()?.len() > 16 * 1024 * 1024;
     let mut data = vec![];
-    f.take(if large {
-        1024 * 1024
-    } else {
-        16 * 1024 * 1024 + 1
-    })
-    .read_to_end(&mut data)?;
+    f.take(if large { PAGE } else { 16 * 1024 * 1024 + 1 })
+        .read_to_end(&mut data)?;
     ensure!(!data.contains(&0), "Binary");
     if large {
         while !data.is_empty() && std::str::from_utf8(&data).is_err_and(|e| e.error_len().is_none())
@@ -76,6 +76,84 @@ pub fn read(p: &Path) -> Result<(String, bool)> {
         }
     }
     Ok((String::from_utf8(data)?, large))
+}
+pub fn scratch(p: &Path) -> bool {
+    p.parent() == Some(home().join("scratch").as_path())
+}
+pub fn new_scratch(name: &str) -> Result<PathBuf> {
+    let dir = home().join("scratch");
+    fs::create_dir_all(&dir)?;
+    for n in 1.. {
+        let p = dir.join(format!("{name}-{n}"));
+        match fs::File::create_new(&p) {
+            Ok(_) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    unreachable!()
+}
+pub fn save_copy(src: &Path, dst: &Path, body: Option<&str>) -> Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(dst.parent().unwrap())?;
+    if let Some(text) = body {
+        tmp.write_all(text.as_bytes())?
+    } else {
+        let mut f = fs::File::open(src)?;
+        let before = f.metadata()?;
+        let n = std::io::copy(&mut f, &mut tmp)?;
+        ensure!(
+            n == before.len() && f.metadata()?.modified()? == before.modified()?,
+            "Source changed during copy"
+        );
+    }
+    tmp.persist_noclobber(dst)?;
+    Ok(())
+}
+pub const PAGE: u64 = 128 * 1024;
+pub fn page(path: &Path, at: u64) -> Result<(u64, String)> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = fs::File::open(path)?;
+    let at = at.min(f.metadata()?.len().saturating_sub(1));
+    f.seek(SeekFrom::Start(at))?;
+    let mut b = vec![];
+    f.take(PAGE).read_to_end(&mut b)?;
+    let skip = b.iter().take(3).take_while(|c| **c & 0xc0 == 0x80).count();
+    let mut b = b.split_off(skip);
+    ensure!(!b.contains(&0), "Binary");
+    if let Err(e) = std::str::from_utf8(&b)
+        && e.error_len().is_none()
+    {
+        b.truncate(e.valid_up_to());
+    }
+    Ok((at + skip as u64, String::from_utf8(b)?))
+}
+pub fn offset(path: &Path, line: usize, col: usize) -> Result<u64> {
+    use std::io::{BufRead, BufReader};
+    let mut f = BufReader::new(fs::File::open(path)?);
+    let mut pos = 0;
+    for _ in 0..line {
+        let n = f.skip_until(b'\n')?;
+        if n == 0 {
+            break;
+        }
+        pos += n;
+    }
+    Ok((pos + col) as u64)
+}
+#[test]
+fn paged_copy_and_navigation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let a = dir.path().join("large");
+    let b = dir.path().join("copy");
+    let data = "汉字\n".repeat(2500000);
+    fs::write(&a, &data)?;
+    assert!(read(&a)?.1);
+    assert!(page(&a, PAGE - 1)?.1.contains("汉字"));
+    assert_eq!(offset(&a, 2000000, 3)?, 14000003);
+    save_copy(&a, &b, None)?;
+    assert_eq!(fs::read(&b)?, data.as_bytes());
+    assert!(save_copy(&a, &b, Some("no")).is_err());
+    Ok(())
 }
 pub fn git(root: &Path, args: &[&str], path: Option<&Path>) -> Result<String> {
     let mut cmd = std::process::Command::new("git");
@@ -256,6 +334,14 @@ fn git_with_spaces() -> Result<()> {
     assert_eq!(head_text(&p)?, "hi\n");
     assert_eq!(changes(root)[0].path.canonicalize()?, p);
     assert_eq!(changes(&dir)[0].path.canonicalize()?, p);
+    git(&dir, &["--literal-pathspecs", "add"], Some(&p))?;
+    assert!(git(&dir, &["diff", "--cached"], Some(&p))?.contains("+changed"));
+    git(
+        &dir,
+        &["--literal-pathspecs", "restore", "--staged"],
+        Some(&p),
+    )?;
+    assert!(git(&dir, &["diff", "--cached"], Some(&p))?.is_empty());
     assert_eq!(git_choices(root, false)?.len(), 1);
     assert_eq!(git_choices(root, true)?.len(), 1);
     Ok(())

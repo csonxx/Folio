@@ -20,6 +20,16 @@ fn file_location(input: &str) -> (&str, Option<usize>) {
     (input, None)
 }
 
+fn initials(s: &str) -> String {
+    let mut boundary = true;
+    s.chars()
+        .filter_map(|c| {
+            let take = c.is_alphanumeric() && (boundary || c.is_uppercase());
+            boundary = !c.is_alphanumeric();
+            take.then_some(c.to_ascii_lowercase())
+        })
+        .collect()
+}
 fn fuzzy(needle: &str, path: &str) -> Option<usize> {
     let mut tail = path;
     let mut score = 0;
@@ -86,6 +96,9 @@ impl Workspace {
         let cancelled = self.cancelled.clone();
         let query = self.query.read(cx).value().to_string();
         let q = query.to_lowercase();
+        self.snippet.clear();
+        self.grouped.clear();
+        self.collapsed.clear();
         self.hits.clear();
         self.busy = false;
         let roots = self.roots.clone();
@@ -95,7 +108,9 @@ impl Workspace {
             (t.path.clone(), e.text().clone(), e.cursor())
         });
         let active = self.current_project();
-        let scope = if self.search_options.all {
+        let scope = if mode == Definition {
+            active.clone()
+        } else if self.search_options.all {
             None
         } else {
             self.scope.clone()
@@ -125,7 +140,45 @@ impl Workspace {
             .map(|d| d.paths.clone())
             .unwrap_or_default();
         let functions = self.functions_only;
+        let limit = self.limit;
+        let recent = self.recent.clone();
+        let mut buffers = HashMap::new();
+        if matches!(mode, Search | Refs | Symbols | Definition) {
+            for t in self.tabs.iter().filter(|t| {
+                t.dirty
+                    && t.editor.is_some()
+                    && scope.as_ref().is_none_or(|p| t.path.starts_with(p))
+            }) {
+                buffers.insert(t.path.clone(), t.editor().read(cx).value().to_string());
+            }
+        }
         match mode {
+            Recent | Projects => {
+                self.hits = if mode == Recent {
+                    &self.recent
+                } else {
+                    &self.projects
+                }
+                .iter()
+                .filter(|p| p.exists() && p.to_string_lossy().to_lowercase().contains(&q))
+                .cloned()
+                .map(Hit::file)
+                .collect()
+            }
+            History | Actions => {
+                self.hits = if mode == History {
+                    self.history.clone()
+                } else {
+                    self.prefs.tools.keys().cloned().collect()
+                }
+                .into_iter()
+                .filter(|s| s.to_lowercase().contains(&q))
+                .map(|label| Hit {
+                    label,
+                    ..Default::default()
+                })
+                .collect()
+            }
             Favorites => {
                 self.hits = self
                     .tree
@@ -137,7 +190,7 @@ impl Workspace {
                     .collect();
             }
             Settings => {
-                self.hits = [Language, Theme, Compact, Commands]
+                self.hits = [Language, Theme, Compact, Prefs, Actions, Commands]
                     .into_iter()
                     .enumerate()
                     .map(|(line, m)| Hit {
@@ -225,7 +278,7 @@ impl Workspace {
                 cx.spawn_in(w, async move |this, cx| {
                     if !refs {
                         cx.background_executor()
-                            .timer(Duration::from_millis(75))
+                            .timer(Duration::from_millis(20))
                             .await;
                         if !this.update(cx, |s, _| s.seq == seq).unwrap_or(false) {
                             return;
@@ -255,6 +308,11 @@ impl Workspace {
                                 })
                                 .collect()
                         };
+                        for p in buffers.keys() {
+                            if !inputs.contains(&p.as_path()) {
+                                inputs.push(p.as_path())
+                            }
+                        }
                         if refs {
                             inputs.retain(|p| {
                                 origin.as_ref().is_some_and(|o| language(o) == language(p))
@@ -284,9 +342,17 @@ impl Workspace {
                                 inputs.swap(0, i);
                             }
                         }
-                        options.stream(inputs, &term, refs, &cancelled, |batch| {
-                            let _ = send.try_send(batch);
-                        })
+                        options.search_buffers(
+                            inputs,
+                            &term,
+                            refs,
+                            &cancelled,
+                            &buffers,
+                            limit,
+                            |batch| {
+                                let _ = send.try_send(batch);
+                            },
+                        )
                     });
                     while let Ok(batch) = receive.recv().await {
                         if !this
@@ -319,6 +385,11 @@ impl Workspace {
                             )
                         }
                         s.busy = false;
+                        if s.mode == Search {
+                            s.hits
+                                .sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+                            s.grouped = s.hits.clone();
+                        }
                         if let Err(e) = result {
                             s.error(e)
                         }
@@ -334,9 +405,6 @@ impl Workspace {
                 self.busy = true;
                 cx.spawn_in(w, async move |this, cx| {
                     if matches!(mode, Files | Symbols) {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(32))
-                            .await;
                         if !this.update(cx, |s, _| s.seq == seq).unwrap_or(false) {
                             return;
                         }
@@ -344,6 +412,7 @@ impl Workspace {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
+                            let mut auto = true;
                             let mut hits = vec![];
                             let indices = || {
                                 roots
@@ -368,12 +437,19 @@ impl Workspace {
                                         break;
                                     }
                                     let name = base(p).to_lowercase();
+                                    let original = base(p);
                                     let score = if name == q {
                                         0
                                     } else if name.starts_with(q) {
                                         1
-                                    } else if let Some(cost) = fuzzy(q, &name) {
-                                        2 + cost
+                                    } else if name.contains(q) {
+                                        2
+                                    } else if initials(original).starts_with(q) {
+                                        3
+                                    } else if let Some(cost) =
+                                        fuzzy(q, &name).filter(|v| *v <= q.len() * 2 + 4)
+                                    {
+                                        5 + cost
                                     } else if q.contains(std::path::MAIN_SEPARATOR)
                                         && let Some(cost) =
                                             fuzzy(q, &relative_path(p, &roots).to_lowercase())
@@ -390,37 +466,68 @@ impl Workspace {
                                     ranked.push((
                                         score,
                                         !local,
+                                        recent.iter().position(|r| r == p).unwrap_or(usize::MAX),
                                         !adjacent,
                                         p.components().count(),
                                         p,
                                     ));
                                 }
-                                if ranked.len() > 500 && roots.len() == 1 {
-                                    ranked.select_nth_unstable(500);
-                                    ranked.truncate(500);
+                                if ranked.len() > limit && roots.len() == 1 {
+                                    ranked.select_nth_unstable(limit);
+                                    ranked.truncate(limit);
                                 }
                                 ranked.sort_unstable();
                                 ranked.dedup();
                                 hits = ranked
                                     .into_iter()
-                                    .take(500)
-                                    .map(|(_, _, _, _, p)| Hit {
+                                    .take(limit)
+                                    .map(|(_, _, _, _, _, p)| Hit {
                                         line: line.unwrap_or(0),
                                         ..Hit::file(p.clone())
                                     })
                                     .collect();
                             } else if mode == Symbols {
+                                let (owner, needle) =
+                                    query.rsplit_once(['.', '/']).unwrap_or(("", &query));
+                                let owner = owner.to_lowercase();
                                 for idx in indices()? {
-                                    hits.extend(idx.lookup(
-                                        &query,
+                                    hits.extend(idx.lookup_limit(
+                                        needle,
                                         false,
                                         scope.as_deref(),
                                         functions,
+                                        limit,
+                                        &owner,
                                     )?);
+                                }
+                                hits.retain(|h| !buffers.contains_key(&h.path));
+                                for (p, body) in &buffers {
+                                    hits.extend(
+                                        declarations(language(p), p, body)
+                                            .into_iter()
+                                            .filter(|(h, f)| {
+                                                (!functions || *f)
+                                                    && h.label
+                                                        .to_lowercase()
+                                                        .starts_with(&needle.to_lowercase())
+                                            })
+                                            .map(|(h, _)| h),
+                                    );
+                                }
+                                if !owner.is_empty() {
+                                    hits.retain(|h| {
+                                        h.detail
+                                            .split_once(" · ")
+                                            .is_some_and(|(o, _)| o.to_lowercase() == owner)
+                                            || h.path
+                                                .ancestors()
+                                                .skip(1)
+                                                .any(|d| base(d).to_lowercase() == owner)
+                                    });
                                 }
                                 hits.sort_by_cached_key(|h| {
                                     (
-                                        h.label.to_lowercase() != q,
+                                        !h.label.eq_ignore_ascii_case(needle),
                                         active.as_ref().is_some_and(|dir| !h.path.starts_with(dir)),
                                         h.label != query,
                                         h.label.to_lowercase(),
@@ -432,7 +539,7 @@ impl Workspace {
                                 hits.dedup_by(|a, b| {
                                     a.path == b.path && a.line == b.line && a.col == b.col
                                 });
-                                hits.truncate(300);
+                                hits.truncate(limit);
                             } else if let Some((p, rope, at)) = arg {
                                 let s = rope.to_string();
                                 match mode {
@@ -451,6 +558,22 @@ impl Workspace {
                                             &indexes,
                                             Some(&cancelled),
                                         )?;
+                                        let name = word(&s, at).0;
+                                        for (path, body) in &buffers {
+                                            if *path == p || language(path) != language(&p) {
+                                                continue;
+                                            }
+                                            let known = hits.iter().any(|h| &h.path == path);
+                                            if known || hits.is_empty() {
+                                                hits.retain(|h| &h.path != path);
+                                                hits.extend(
+                                                    symbols(path, body)
+                                                        .into_iter()
+                                                        .filter(|h| h.label == name),
+                                                )
+                                            }
+                                        }
+                                        auto = hits.len() == 1 && confident(&p, &s, at, &hits[0]);
                                     }
                                     Imports | Calls => hits = related(&p, &s, at, mode == Imports),
                                     Precise | Impl | FindRefs => {
@@ -465,7 +588,7 @@ impl Workspace {
                                     _ => {}
                                 }
                             }
-                            anyhow::Ok(hits)
+                            anyhow::Ok((hits, auto))
                         })
                         .await;
                     let _ = this.update_in(cx, |s, w, cx| {
@@ -474,7 +597,7 @@ impl Workspace {
                         }
                         s.busy = false;
                         match result {
-                            Ok(hits) => {
+                            Ok((hits, auto)) => {
                                 if metrics {
                                     eprintln!(
                                         "folio.query {mode:?} hits={} {:?}",
@@ -483,9 +606,14 @@ impl Workspace {
                                     )
                                 }
                                 s.hits = hits;
-                                if matches!(mode, Definition | Precise | Impl) && s.hits.len() == 1
+                                s.snippet(cx);
+                                if auto
+                                    && matches!(mode, Definition | Precise | Impl)
+                                    && s.hits.len() == 1
                                 {
                                     s.choose(0, w, cx)
+                                } else if mode == Definition {
+                                    s.focus.focus(w, cx)
                                 }
                             }
                             Err(e) => s.error(e),
@@ -503,8 +631,41 @@ impl Workspace {
             return;
         };
         let mode = self.mode;
+        if mode == Review {
+            return;
+        }
+        if mode == CompleteWord {
+            if let Some(t) = self.current().filter(|t| t.path == h.path && !t.large) {
+                let editor = t.editor().clone();
+                if editor.read(cx).cursor() == h.line {
+                    editor.update(cx, |e, cx| {
+                        e.replace_ranges([(h.col..h.line, h.label)], w, cx)
+                    });
+                }
+            }
+            self.mode = Explorer;
+            self.refocus(w, cx);
+            cx.notify();
+            return;
+        }
+        if mode == Actions {
+            self.mode = Explorer;
+            self.run_tool(Some(h.label), false, w, cx);
+            self.refocus(w, cx);
+            return;
+        }
+        if mode == History {
+            self.action(Search, w, cx);
+            self.query.update(cx, |e, cx| e.set_value(h.label, w, cx));
+            self.filter(w, cx);
+            return;
+        }
         if mode == Settings {
-            self.action([Language, Theme, Compact, Commands][h.line], w, cx);
+            self.action(
+                [Language, Theme, Compact, Prefs, Actions, Commands][h.line],
+                w,
+                cx,
+            );
             if self.mode == Settings {
                 self.filter(w, cx);
             }
@@ -518,7 +679,7 @@ impl Workspace {
         if mode == Language {
             self.lang = h.line;
             gpui_kit::component::set_locale(LANGS[self.lang].0);
-        } else if mode == Worktrees {
+        } else if matches!(mode, Worktrees | Projects) {
             self.add(h.path);
         } else if mode == Branches {
             if self
@@ -541,6 +702,11 @@ impl Workspace {
                         .await;
                     let _ = this.update(cx, |s, cx| {
                         s.busy = false;
+                        if s.mode == Search {
+                            s.hits
+                                .sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+                            s.grouped = s.hits.clone();
+                        }
                         if let Err(e) = result {
                             s.error(e)
                         }
@@ -592,13 +758,25 @@ impl Workspace {
     pub(super) fn close(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         if self.tabs[i].dirty {
             self.select(i, w, cx);
-            self.info = self.t(Unsaved).into();
+            if self.active == Some(i) {
+                self.confirm_discard(true, w, cx);
+            }
             return;
         }
         if self.secondary.as_ref() == Some(&self.tabs[i].path) {
             self.secondary = None
         }
-        self.tabs.remove(i);
+        let tab = self.tabs.remove(i);
+        if self.transient.as_ref() == Some(&tab.path) {
+            self.transient = None;
+        }
+        self.pins.retain(|p| *p != tab.path);
+        if disk::scratch(&tab.path) {
+            if fs::metadata(&tab.path).is_ok_and(|m| m.len() == 0) {
+                let _ = fs::remove_file(&tab.path);
+            }
+            self.recent.retain(|p| *p != tab.path);
+        }
         if self.tabs.is_empty() {
             self.active = None;
             self.refresh_outline(cx);
@@ -619,14 +797,85 @@ impl Workspace {
         self.persist(cx);
         cx.notify()
     }
+    pub(super) fn save_current(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.active {
+            let t = &mut self.tabs[i];
+            if t.dirty && !t.large && !t.conflict {
+                let body = t.body(cx);
+                match disk::save(&t.path, &t.original, &body) {
+                    Ok(()) => {
+                        t.original = disk::hash(&body);
+                        t.stamp = stamp(&t.path);
+                        t.dirty = false;
+                        if t.path == actions::prefs() {
+                            match actions::Preferences::read() {
+                                Ok(p) => self.prefs = p,
+                                Err(e) => self.error(e),
+                            }
+                        }
+                        if let Some(r) = self.root() {
+                            let _ = self.events.try_send(r);
+                        }
+                    }
+                    Err(e) => {
+                        t.conflict =
+                            fs::read_to_string(&t.path).is_ok_and(|v| disk::hash(&v) != t.original);
+                        self.error(e);
+                    }
+                }
+            }
+        }
+    }
+    pub(super) fn remember_search(&mut self, cx: &App) {
+        let q = self.query.read(cx).value().to_string();
+        if self.mode == Search && !q.is_empty() {
+            self.history.retain(|s| *s != q);
+            self.history.insert(0, q);
+            self.history.truncate(50);
+        }
+    }
     pub(super) fn switch_search(&mut self, m: Msg, w: &mut Window, cx: &mut Context<Self>) {
+        self.remember_search(cx);
         self.mode = m;
         self.info.clear();
         self.query.update(cx, |e, cx| e.focus(w, cx));
         self.filter(w, cx)
     }
     pub(super) fn action(&mut self, m: Msg, w: &mut Window, cx: &mut Context<Self>) {
+        if matches!(m, NextMatch | PrevMatch) {
+            if !self.hits.is_empty() {
+                let n = self.hits.len();
+                let i = if m == NextMatch {
+                    (self.selected + 1) % n
+                } else {
+                    (self.selected + n - 1) % n
+                };
+                self.scroll.scroll_to_item(i, ScrollStrategy::Top);
+                self.choose(i, w, cx)
+            }
+            return;
+        }
+        if m == More {
+            self.limit += 500;
+            self.filter(w, cx);
+            return;
+        }
+        if m == Review {
+            self.review(w, cx);
+            return;
+        }
+        if m == ApplyEdits {
+            self.apply_edits(w, cx);
+            return;
+        }
+        if self.mode == Review {
+            self.edits.clear();
+            self.preview = None;
+            self.mode = Explorer;
+        }
+        self.remember_search(cx);
         self.cancel_query();
+        self.limit = 500;
         self.busy = false;
         self.info.clear();
         self.tree.edit = None;
@@ -669,75 +918,88 @@ impl Workspace {
                 })
                 .detach();
             }
-            New | SaveAs => {
-                let Some(dir) = self
-                    .root()
-                    .or_else(|| self.current()?.path.parent().map(PathBuf::from))
-                    .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().into()))
-                else {
+            New => match disk::new_scratch(self.t(Scratch)) {
+                Ok(p) => self.open(Hit::file(p), false, w, cx),
+                Err(e) => self.error(e),
+            },
+            SaveAs => self.save_copy(false, w, cx),
+            Save if self.current().is_some_and(|t| disk::scratch(&t.path)) => {
+                self.save_copy(false, w, cx)
+            }
+            Save if self.prefs.format_on_save
+                && self.current().is_some_and(|t| {
+                    t.dirty && self.prefs.formatters.contains_key(language(&t.path))
+                }) =>
+            {
+                self.run_tool(None, true, w, cx)
+            }
+            Save => self.save_current(w, cx),
+            FormatFile => self.run_tool(None, false, w, cx),
+            CompleteWord => self.complete_word(w, cx),
+            StageFile | UnstageFile => self.git_stage(m == StageFile, w, cx),
+            NewShell => {
+                if let Some(t) = self.shell.take() {
+                    self.shells.push(t)
+                }
+                self.terminal_visible = false;
+                self.action(Terminal, w, cx)
+            }
+            NextShell => {
+                if !self.shells.is_empty() {
+                    let next = self.shells.remove(0);
+                    if let Some(t) = self.shell.replace(next) {
+                        self.shells.push(t)
+                    }
+                    self.terminal_visible = false;
+                    self.action(Terminal, w, cx)
+                }
+            }
+            PinTab => {
+                self.transient = None;
+                if let Some(i) = self.active {
+                    let p = self.tabs[i].path.clone();
+                    if self.pins.contains(&p) {
+                        self.pins.retain(|v| v != &p)
+                    } else {
+                        self.pins.push(p.clone());
+                        self.reorder(&p, 0, cx)
+                    }
+                }
+            }
+            CycleTab => {
+                if let Some(i) = self.recent.iter().find_map(|p| {
+                    self.tabs
+                        .iter()
+                        .position(|t| &t.path == p && !self.current().is_some_and(|t| &t.path == p))
+                }) {
+                    self.select(i, w, cx)
+                }
+            }
+            PrevPage | NextPage => {
+                if let Some(i) = self.active.filter(|i| self.tabs[*i].large) {
+                    let t = &self.tabs[i];
+                    let next = if m == PrevPage {
+                        t.offset.saturating_sub(disk::PAGE)
+                    } else {
+                        t.offset + t.editor().read(cx).value().len() as u64
+                    };
+                    if fs::metadata(&t.path).is_ok_and(|m| next < m.len()) {
+                        self.load_page(i, Some(next), 0, 0, w, cx)
+                    }
+                }
+            }
+            Prefs => {
+                let p = actions::prefs();
+                if !p.exists()
+                    && let Err(e) =
+                        disk::persist(&p, &serde_json::to_vec_pretty(&self.prefs).unwrap())
+                {
+                    self.error(e);
                     return;
-                };
-                let body = if m == SaveAs {
-                    let Some(t) = self.current() else { return };
-                    t.body(cx)
-                } else {
-                    String::new()
-                };
-                let rx = cx.prompt_for_new_path(&dir, None);
-                cx.spawn_in(w, async move |this, cx| {
-                    if let Ok(Ok(Some(p))) = rx.await {
-                        let _ = this.update_in(cx, |s, w, cx| {
-                            use std::io::Write;
-                            match fs::File::create_new(&p)
-                                .and_then(|mut f| f.write_all(body.as_bytes()))
-                            {
-                                Ok(()) => s.open(Hit::file(p), false, w, cx),
-                                Err(e) => s.error(e),
-                            }
-                            s.persist(cx);
-                            cx.notify()
-                        });
-                    }
-                })
-                .detach();
-            }
-            Save => {
-                if let Some(i) = self.active {
-                    let t = &mut self.tabs[i];
-                    if t.dirty && !t.large && !t.conflict {
-                        let body = t.body(cx);
-                        match disk::save(&t.path, &t.original, &body) {
-                            Ok(()) => {
-                                t.original = disk::hash(&body);
-                                t.stamp = stamp(&t.path);
-                                t.dirty = false;
-                                if let Some(r) = self.root() {
-                                    let _ = self.events.try_send(r);
-                                }
-                            }
-                            Err(e) => {
-                                t.conflict = true;
-                                self.error(e);
-                            }
-                        }
-                    }
                 }
+                self.open(Hit::file(p), false, w, cx)
             }
-            Discard => {
-                if let Some(i) = self.active {
-                    let tab = &self.tabs[i];
-                    let h = tab.location(cx);
-                    match disk::read(&tab.path) {
-                        Ok(_) => {
-                            let _ = fs::remove_file(disk::draft(&tab.path));
-                            self.tabs.remove(i);
-                            self.active = None;
-                            self.open(h, true, w, cx);
-                        }
-                        Err(e) => self.error(e),
-                    }
-                }
-            }
+            Discard => self.confirm_discard(false, w, cx),
             Close => {
                 if let Some(i) = self.active {
                     self.close(i, w, cx)
@@ -781,7 +1043,8 @@ impl Workspace {
             }
             StopShell => {
                 self.terminal_visible = false;
-                self.shell = None;
+                self.shell = self.shells.pop();
+                self.terminal_visible = self.shell.is_some();
                 self.refocus(w, cx);
             }
             Restore => {
@@ -846,7 +1109,7 @@ impl Workspace {
                     }
                 }
             }
-            Diff | Blame => {
+            Diff | StagedDiff | Blame => {
                 if self.preview.take().is_some() {
                     cx.notify();
                     return;
@@ -861,7 +1124,9 @@ impl Workspace {
                             .spawn(async move {
                                 disk::git(
                                     &root,
-                                    if m == Diff {
+                                    if m == StagedDiff {
+                                        &["diff", "--cached", "--no-ext-diff", "--no-textconv"]
+                                    } else if m == Diff {
                                         &["diff", "--no-ext-diff", "--no-textconv", "HEAD"]
                                     } else {
                                         &["blame", "--date=short"]
@@ -881,7 +1146,11 @@ impl Workspace {
                                         s.t(m).into(),
                                         cx.new(|cx| {
                                             EditorState::new(w, cx)
-                                                .language(if m == Diff { "diff" } else { "text" })
+                                                .language(if matches!(m, Diff | StagedDiff) {
+                                                    "diff"
+                                                } else {
+                                                    "text"
+                                                })
                                                 .default_value(value)
                                                 .soft_wrap(false)
                                         }),
@@ -938,7 +1207,15 @@ impl Workspace {
         } else {
             mods.control
         };
-        if self.tree.edit.is_some() && key == "escape" {
+        if key == "f3" && matches!(self.mode, Search | Refs) {
+            self.action(if mods.shift { PrevMatch } else { NextMatch }, w, cx)
+        } else if matches!(self.mode, CompleteWord | Definition) && matches!(key, "enter" | "tab") {
+            self.choose(self.selected, w, cx)
+        } else if mods.control && key == "tab" {
+            self.action(CycleTab, w, cx)
+        } else if mods.control && key == "space" {
+            self.action(CompleteWord, w, cx)
+        } else if self.tree.edit.is_some() && key == "escape" {
             self.tree.edit = None;
             self.refocus(w, cx);
             cx.notify();
@@ -970,12 +1247,18 @@ impl Workspace {
         }) {
             self.action(*cmd, w, cx)
         } else if key == "escape" && self.mode != Explorer {
+            if self.mode == Review {
+                self.preview = None;
+                self.edits.clear();
+            }
+            self.remember_search(cx);
             self.cancel_query();
             self.mode = Explorer;
             self.refocus(w, cx);
             cx.notify()
         } else if self.mode != Explorer
-            && (self.query.read(cx).focus_handle(cx).is_focused(w)
+            && (matches!(self.mode, CompleteWord | Definition)
+                || self.query.read(cx).focus_handle(cx).is_focused(w)
                 || (self.mode == Search && self.pattern.read(cx).focus_handle(cx).is_focused(w)))
             && matches!(key, "up" | "down")
         {
@@ -984,6 +1267,7 @@ impl Workspace {
             } else {
                 (self.selected + 1).min(self.hits.len().saturating_sub(1))
             };
+            self.snippet(cx);
             self.scroll
                 .scroll_to_item(self.selected, ScrollStrategy::Top);
             cx.notify()
@@ -997,7 +1281,17 @@ impl Workspace {
 pub(super) fn filterable(m: Msg) -> bool {
     matches!(
         m,
-        Search | Files | Symbols | Outline | Commands | Changes | Favorites
+        Search
+            | Files
+            | Symbols
+            | Outline
+            | Commands
+            | Changes
+            | Favorites
+            | Recent
+            | Projects
+            | Actions
+            | History
     )
 }
 pub(super) fn relative_path(p: &Path, roots: &[PathBuf]) -> String {

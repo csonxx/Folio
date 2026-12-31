@@ -18,14 +18,32 @@ use std::{
     time::Duration,
 };
 
+mod actions;
 mod commands;
 mod demand;
 mod explorer;
 mod navigation;
+mod review;
 mod smoke;
 mod terminal;
 mod view;
 const SHORTCUTS: &[(Msg, &str)] = &[
+    (Recent, ""),
+    (Projects, ""),
+    (CycleTab, ""),
+    (PinTab, ""),
+    (History, ""),
+    (FormatFile, ""),
+    (CompleteWord, ""),
+    (StageFile, ""),
+    (UnstageFile, ""),
+    (StagedDiff, ""),
+    (NewShell, ""),
+    (NextShell, ""),
+    (Prefs, ""),
+    (Actions, ""),
+    (PrevPage, ""),
+    (NextPage, ""),
     (Open, "⇧O"),
     (File, "O"),
     (New, "N"),
@@ -68,6 +86,7 @@ const SHORTCUTS: &[(Msg, &str)] = &[
 struct Tab {
     path: PathBuf,
     editor: Option<Entity<EditorState>>,
+    offset: u64,
     saved: Option<Hit>,
     original: String,
     stamp: Option<(i64, i64)>,
@@ -107,8 +126,12 @@ impl Tab {
         let line = e.cursor_position().line as usize;
         Hit {
             path: self.path.clone(),
-            line,
-            col: e.cursor().saturating_sub(e.text().line_start_offset(line)),
+            line: if self.large { 0 } else { line },
+            col: if self.large {
+                self.offset as usize + e.cursor()
+            } else {
+                e.cursor().saturating_sub(e.text().line_start_offset(line))
+            },
             ..Default::default()
         }
     }
@@ -142,6 +165,19 @@ struct Snapshot {
     changes: Vec<Hit>,
 }
 pub struct Workspace {
+    edits: Vec<review::Edit>,
+    snippet: String,
+    collapsed: HashSet<PathBuf>,
+    grouped: Vec<Hit>,
+    prefs: actions::Preferences,
+    recent: Vec<PathBuf>,
+    projects: Vec<PathBuf>,
+    pins: Vec<PathBuf>,
+    transient: Option<PathBuf>,
+    history: Vec<String>,
+    limit: usize,
+    replacement: Entity<InputState>,
+    shells: Vec<Entity<terminal::Shell>>,
     roots: Vec<PathBuf>,
     snapshots: HashMap<PathBuf, Snapshot>,
     expanded: HashSet<PathBuf>,
@@ -170,6 +206,7 @@ pub struct Workspace {
     selected: usize,
     scroll: UniformListScrollHandle,
     seq: u64,
+    page_seq: u64,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     info: String,
     busy: bool,
@@ -235,6 +272,10 @@ impl Workspace {
     }
     fn persist(&self, cx: &App) {
         let session = Session {
+            recent: self.recent.clone(),
+            projects: self.projects.clone(),
+            pins: self.pins.clone(),
+            zoom: Some(self.zoom),
             roots: self.roots.clone(),
             tabs: self.tabs.iter().map(|t| t.location(cx)).collect(),
             current: self.current().map(|t| t.path.clone()),
@@ -299,6 +340,7 @@ impl Workspace {
             hits: vec![],
             selected: 0,
             seq: 0,
+            page_seq: 0,
             cancelled: Default::default(),
             scroll: UniformListScrollHandle::new(),
             info: String::new(),
@@ -311,7 +353,20 @@ impl Workspace {
             pending: HashSet::new(),
             shell: None,
             terminal_visible: false,
-            zoom: 14.,
+            zoom: session.zoom.unwrap_or(14.).clamp(10., 30.),
+            edits: vec![],
+            snippet: String::new(),
+            collapsed: HashSet::new(),
+            grouped: vec![],
+            prefs: actions::Preferences::read().unwrap_or_default(),
+            recent: session.recent,
+            projects: session.projects,
+            pins: session.pins,
+            transient: None,
+            history: vec![],
+            limit: 500,
+            shells: vec![],
+            replacement: cx.new(|cx| InputState::new(w, cx).placeholder(Replacement.get(lang))),
             bindings: commands::bindings(),
         };
         cx.subscribe_in(&s.pattern, w, |this, _, ev: &InputEvent, w, cx| match ev {
@@ -449,6 +504,33 @@ impl Workspace {
             gpui_kit::component::input::Replace,
             Some("Input"),
         )]);
+        use gpui_kit::component::input::{
+            CopyLineDown, CopyLineUp, DeleteLine, MoveLineDown, MoveLineUp, ToggleComments,
+        };
+        cx.bind_keys([
+            KeyBinding::new(
+                if cfg!(target_os = "macos") {
+                    "cmd-/"
+                } else {
+                    "ctrl-/"
+                },
+                ToggleComments,
+                Some("Input"),
+            ),
+            KeyBinding::new("alt-up", MoveLineUp, Some("Input")),
+            KeyBinding::new("alt-down", MoveLineDown, Some("Input")),
+            KeyBinding::new("alt-shift-up", CopyLineUp, Some("Input")),
+            KeyBinding::new("alt-shift-down", CopyLineDown, Some("Input")),
+            KeyBinding::new(
+                if cfg!(target_os = "macos") {
+                    "cmd-shift-k"
+                } else {
+                    "ctrl-shift-k"
+                },
+                DeleteLine,
+                Some("Input"),
+            ),
+        ]);
         let weak = cx.weak_entity();
         w.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |s, cx| s.flush(cx)).unwrap_or(true)
@@ -613,6 +695,9 @@ impl Workspace {
             return;
         }
         self.expanded.insert(root.clone());
+        self.projects.retain(|p| p != &root);
+        self.projects.insert(0, root.clone());
+        self.projects.truncate(30);
         self.roots.push(root.clone());
         let _ = self.events.try_send(root);
         self.rebuild();
@@ -640,6 +725,7 @@ impl Workspace {
             self.cancel_query();
         }
         self.active = Some(i);
+        self.touch(i, cx);
         self.follow_search_scope(w, cx);
         self.info.clear();
         self.preview = None;
@@ -678,20 +764,21 @@ impl Workspace {
             let dirty = draft.is_some();
             let conflict = draft.as_ref().is_some_and(|d| d.original != original);
             let value = draft.map(|d| d.body).unwrap_or(content);
-            let lang = if value.len() > 2 * 1024 * 1024 {
+            let lang = if large || value.len() > 2 * 1024 * 1024 {
                 "text"
             } else {
                 language(&p)
             };
             let weak = cx.weak_entity();
+            let prefs = &self.prefs;
             let editor = cx.new(|cx| {
                 let mut editor = EditorState::new(w, cx)
                     .language(lang)
-                    .line_number(true)
+                    .line_number(prefs.line_numbers)
                     .match_brackets(true)
                     .folding(true)
-                    .indent_guides(true)
-                    .soft_wrap(false)
+                    .indent_guides(prefs.indent_guides)
+                    .soft_wrap(prefs.wrap && !large)
                     .default_value(value);
                 if lang != "text" {
                     navigation::attach(&mut editor, weak, p.clone());
@@ -714,11 +801,14 @@ impl Workspace {
                         s.refresh_outline(cx);
                     }
                 }
-                if matches!(event, InputEvent::Change) {
+                if matches!(event, InputEvent::Change) && !s.tabs[i].large {
                     if s.active == Some(i) {
                         s.refresh_outline(cx);
                     }
                     let t = &mut s.tabs[i];
+                    if s.transient.as_ref() == Some(&t.path) {
+                        s.transient = None;
+                    }
                     t.dirty = true;
                     let p = t.path.clone();
                     if s.pending.insert(p.clone()) {
@@ -742,6 +832,7 @@ impl Workspace {
             });
             let tab = Tab {
                 editor: Some(editor),
+                offset: 0,
                 saved: None,
                 stamp: stamp(&p),
                 path: p,
@@ -752,7 +843,9 @@ impl Workspace {
                 crlf,
                 _events: Some(events),
             };
-            self.warm_file(&tab.path, cx);
+            if !large {
+                self.warm_file(&tab.path, cx);
+            }
             if std::env::var_os("FOLIO_METRICS").is_some() {
                 eprintln!("folio.buffer")
             }
@@ -765,6 +858,10 @@ impl Workspace {
             }
         };
         self.select(i, w, cx);
+        if jump && self.tabs[i].large && (h.line > 0 || h.col > 0) {
+            self.seek_line(i, h.line, h.col, w, cx);
+            return;
+        }
         if jump {
             self.tabs[i].editor().update(cx, |e, cx| {
                 let line = h.line.min(e.text().lines_len().saturating_sub(1));
@@ -788,6 +885,7 @@ impl Workspace {
                     continue;
                 }
                 if !tab.dirty {
+                    tab.offset = 0;
                     tab.original = disk::hash(&text);
                     tab.large = large;
                     tab.crlf = text.contains("\r\n");
