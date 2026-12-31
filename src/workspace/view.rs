@@ -95,6 +95,64 @@ impl Workspace {
             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
             .on_click(cx.listener(move |s, _, w, cx| s.action(m, w, cx)))
     }
+    fn search_toggle(
+        &self,
+        mode: Msg,
+        label: String,
+        on: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let tip = self.t(mode);
+        row()
+            .id(("switch", mode as usize))
+            .h(px(23.))
+            .px_1()
+            .min_w_0()
+            .rounded(px(4.))
+            .justify_center()
+            .cursor_pointer()
+            .hover(|d| d.bg(rgba(0x88888830)))
+            .when(on, |d| {
+                d.bg(rgba(0xff632b25))
+                    .text_color(rgb(if self.light { 0xb63b13 } else { 0xff9068 }))
+            })
+            .text_size(px(12.))
+            .child(div().truncate().child(label))
+            .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+            .on_click(cx.listener(move |s, _, w, cx| {
+                let opt = &mut s.search_options;
+                match mode {
+                    CaseSensitive => opt.sensitive = !opt.sensitive,
+                    WholeWord => opt.whole = !opt.whole,
+                    RegexMode => opt.regex = !opt.regex,
+                    _ => opt.all = !opt.all,
+                }
+                s.filter(w, cx)
+            }))
+    }
+
+    fn tab_label(&self, path: &Path) -> String {
+        let name = base(path);
+        let others = self
+            .tabs
+            .iter()
+            .filter(|t| t.path != path && base(&t.path) == name)
+            .collect::<Vec<_>>();
+        if others.is_empty() {
+            return name.into();
+        }
+        for parent in path.ancestors().skip(1) {
+            let depth = path.components().count() - parent.components().count() + 1;
+            let suffix = path
+                .components()
+                .skip(path.components().count().saturating_sub(depth))
+                .collect::<PathBuf>();
+            if others.iter().all(|t| !t.path.ends_with(&suffix)) {
+                return format!("{name} · {}", suffix.parent().unwrap_or(parent).display());
+            }
+        }
+        path.display().to_string()
+    }
     fn sidebar(&self, width: f32, cx: &Context<Self>) -> impl IntoElement {
         let mode = self.mode;
         let dim = cx.theme().muted_foreground;
@@ -128,12 +186,63 @@ impl Workspace {
             .when(filterable(mode), |d| {
                 d.child(div().px_2().pb_2().child(Input::new(&self.query)))
             })
+            .when(mode == Search, |d| {
+                d.child(div().px_2().pb_1().child(Input::new(&self.pattern)))
+            })
+            .when(matches!(mode, Search | Files | Symbols | Refs), |d| {
+                let opt = self.search_options;
+                let label = if !opt.all {
+                    self.scope.as_deref().map(base)
+                } else {
+                    None
+                }
+                .unwrap_or(self.t(AllProjects));
+                let bar = row()
+                    .px_2()
+                    .pb_1()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .text_color(dim)
+                    .when(mode == Search, |r| {
+                        r.child(self.search_toggle(CaseSensitive, "Aa".into(), opt.sensitive, cx))
+                            .child(self.search_toggle(WholeWord, "‘ab’".into(), opt.whole, cx))
+                            .child(self.search_toggle(RegexMode, ".*".into(), opt.regex, cx))
+                    })
+                    .child(self.search_toggle(
+                        AllProjects,
+                        format!("{label} ⇄"),
+                        !opt.all && self.scope.is_some(),
+                        cx,
+                    ))
+                    .child(div().flex_1())
+                    .child(div().flex_shrink_0().text_size(px(11.)).child(format!(
+                        "{n}{}",
+                        if self.busy {
+                            "…"
+                        } else if n == if mode == Symbols { 300 } else { 500 } {
+                            "+"
+                        } else {
+                            ""
+                        }
+                    )));
+                d.child(bar)
+            })
             .when(n == 0, |d| {
-                d.child(div().p_3().text_color(dim).child(self.t(if self.busy {
+                let message = if self.busy {
                     Loading
+                } else if matches!(mode, Search | Symbols) && self.query.read(cx).value().is_empty()
+                {
+                    SearchHint
+                } else if (matches!(mode, Definition | Symbols)
+                    && self.ready.len() != self.roots.len())
+                    || (matches!(mode, Search | Refs | Files)
+                        && self.snapshots.len() != self.roots.len())
+                {
+                    Indexing
                 } else {
                     Msg::Empty
-                })))
+                };
+                d.child(div().p_3().text_color(dim).child(self.t(message)))
             })
             .child(
                 uniform_list(
@@ -167,11 +276,22 @@ impl Workspace {
                                         if matches!(mode, Files | Remove | Worktrees | Favorites) {
                                             rel
                                         } else {
-                                            format!("{}:{}  {}", rel, h.line + 1, h.detail)
+                                            format!("{}:{}  ·  {}", base(&h.path), h.line + 1, rel)
                                         }
                                     };
                                     Some(
                                         d.h(px(if compact { 30. } else { 46. }))
+                                            .when(!h.path.as_os_str().is_empty(), |d| {
+                                                let tooltip = format!(
+                                                    "{}:{}  {}",
+                                                    h.path.display(),
+                                                    h.line + 1,
+                                                    h.detail
+                                                );
+                                                d.tooltip(move |w, cx| {
+                                                    Tooltip::new(tooltip.clone()).build(w, cx)
+                                                })
+                                            })
                                             .when(s.selected == i, |d| d.bg(rgb(bg)))
                                             .child(
                                                 col()
@@ -341,7 +461,11 @@ impl Workspace {
                             )
                             .hover(|d| d.bg(rgba(0x88888820)))
                             .child(file_icon(&t.path))
-                            .child(base(&t.path).to_string())
+                            .child(self.tab_label(&t.path))
+                            .tooltip({
+                                let path = t.path.display().to_string();
+                                move |w, cx| Tooltip::new(path.clone()).build(w, cx)
+                            })
                             .child(
                                 row()
                                     .id(("close", i))
@@ -376,7 +500,16 @@ impl Render for Workspace {
         let branch = root
             .as_ref()
             .and_then(|p| self.snapshots.get(p))
-            .map(|s| s.branch.clone())
+            .and_then(|s| {
+                s.branches
+                    .iter()
+                    .filter(|(p, _)| {
+                        self.current()
+                            .map_or_else(|| Some(*p) == root.as_ref(), |t| t.path.starts_with(p))
+                    })
+                    .max_by_key(|(p, _)| p.components().count())
+                    .map(|(_, b)| b.clone())
+            })
             .unwrap_or_default();
         let count: usize = self.snapshots.values().map(|s| s.changes.len()).sum();
         let t = self.current();
@@ -411,7 +544,11 @@ impl Render for Workspace {
                 s.resize_side(w.mouse_position().x, w, cx);
                 s.persist(cx)
             }))
-            .capture_key_down(cx.listener(Self::handle))
+            .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if !commands::intercepted(&e.keystroke) {
+                    s.handle(&e.keystroke, w, cx)
+                }
+            }))
             .text_size(px(13.))
             .font_family(cx.theme().font_family.clone())
             .bg(cx.theme().background)
@@ -541,11 +678,15 @@ impl Render for Workspace {
                                 } else {
                                     "loader"
                                 }))
-                                .child(self.t(if self.roots.len() == self.ready.len() {
-                                    Indexed
+                                .child(if self.roots.len() == self.ready.len() {
+                                    self.t(Indexed).to_string()
+                                } else if let Some((done, total)) =
+                                    self.snapshots.values().find_map(|s| s.progress)
+                                {
+                                    format!("{} {done}/{total}", self.t(Indexing))
                                 } else {
-                                    Indexing
-                                })),
+                                    self.t(Indexing).to_string()
+                                }),
                         )
                     })
                     .child(

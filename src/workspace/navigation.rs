@@ -7,34 +7,25 @@ use std::rc::Rc;
 
 struct Local {
     owner: WeakEntity<Workspace>,
-    lang: &'static str,
+    path: PathBuf,
 }
 impl Local {
-    fn candidates(&self, word: String, cx: &App) -> Task<anyhow::Result<Vec<Hit>>> {
+    fn candidates(&self, rope: Rope, offset: usize, cx: &App) -> Task<anyhow::Result<Vec<Hit>>> {
         let Some(owner) = self.owner.upgrade() else {
             return Task::ready(Ok(vec![]));
         };
         let roots = owner.read(cx).roots.clone();
-        let lang = self.lang;
+        let path = self.path.clone();
         cx.background_executor().spawn(async move {
-            let mut hits = vec![];
-            if word.is_empty() || word.len() > 200 {
-                return Ok(hits);
+            let src = rope.to_string();
+            if word(&src, offset).0.len() > 200 {
+                return Ok(vec![]);
             }
-            for r in roots {
-                if let Ok(idx) = Index::open(&r) {
-                    hits.extend(
-                        idx.find(&word, true)?
-                            .into_iter()
-                            .filter(|h| language(&h.path) == lang)
-                            .take(5),
-                    )
-                }
-                if hits.len() >= 5 {
-                    break;
-                }
-            }
-            Ok(hits)
+            let indices = roots
+                .iter()
+                .filter_map(|r| Index::open(r).ok())
+                .collect::<Vec<_>>();
+            definitions(&path, &src, offset, &indices)
         })
     }
 }
@@ -49,7 +40,7 @@ impl HoverProvider for Local {
         let Some(range) = text.word_range(offset) else {
             return Task::ready(Ok(None));
         };
-        let hits = self.candidates(text.slice(range.clone()).to_string(), cx);
+        let hits = self.candidates(text.clone(), range.start, cx);
         let range = Range::new(
             text.offset_to_position(range.start),
             text.offset_to_position(range.end),
@@ -82,7 +73,7 @@ impl DefinitionProvider for Local {
         let Some(range) = text.word_range(offset) else {
             return Task::ready(Ok(vec![]));
         };
-        let hits = self.candidates(text.slice(range.clone()).to_string(), cx);
+        let hits = self.candidates(text.clone(), range.start, cx);
         let target = Range::new(
             text.offset_to_position(range.start),
             text.offset_to_position(range.end),
@@ -100,15 +91,10 @@ impl DefinitionProvider for Local {
         })
     }
 }
-pub(super) fn attach(
-    editor: &mut EditorState,
-    lang: &'static str,
-    weak: WeakEntity<Workspace>,
-    path: PathBuf,
-) {
+pub(super) fn attach(editor: &mut EditorState, weak: WeakEntity<Workspace>, path: PathBuf) {
     let provider = Rc::new(Local {
         owner: weak.clone(),
-        lang,
+        path: path.clone(),
     });
     editor.lsp_mut().hover_provider = Some(provider.clone());
     editor.lsp_mut().definition_provider = Some(provider);

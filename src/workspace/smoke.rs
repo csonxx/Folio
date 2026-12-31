@@ -149,6 +149,34 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
                 break;
             }
         }
+        for (mode, query, line) in [
+            (Files, "added.go:2", 1),
+            (Search, "func Added", 1),
+            (Symbols, "Add", 1),
+        ] {
+            this.update_in(cx, |s, w, cx| {
+                s.action(mode, w, cx);
+                s.query
+                    .update(cx, |e, cx| e.set_value("not-the-latest-query", w, cx));
+                s.query.update(cx, |e, cx| e.set_value(query, w, cx));
+                s.filter(w, cx);
+            })
+            .unwrap();
+            for _ in 0..100 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                if this.update(cx, |s, _| !s.busy).unwrap_or(false) {
+                    break;
+                }
+            }
+            this.update(cx, |s, _| {
+                assert_eq!(s.hits.len(), 1, "{mode:?}: {:?}", s.hits);
+                assert_eq!(base(&s.hits[0].path), "added.go");
+                assert_eq!(s.hits[0].line, line);
+            })
+            .unwrap();
+        }
         this.update(cx, |s, cx| {
             assert_eq!(s.watchers.len(), 1);
             assert_eq!(

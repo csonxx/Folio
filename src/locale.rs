@@ -22,6 +22,11 @@ macro_rules! messages {
     }
 }
 messages! {
+AllProjects=>["All projects","全部项目","所有專案","ทุกโปรเจกต์","Все проекты","Todos los proyectos","Tous les projets","Alle Projekte"];
+CaseSensitive=>["Match case","区分大小写","區分大小寫","ตรงตามตัวพิมพ์","Учитывать регистр","Distinguir mayúsculas","Respecter la casse","Groß-/Kleinschreibung"];
+WholeWord=>["Whole word","全词匹配","全字比對","ทั้งคำ","Слово целиком","Palabra completa","Mot entier","Ganzes Wort"];
+RegexMode=>["Regular expression","正则表达式","正規表示式","นิพจน์ปรกติ","Регулярное выражение","Expresión regular","Expression régulière","Regulärer Ausdruck"];
+SearchHint=>["Type to search","输入搜索内容","輸入搜尋內容","พิมพ์เพื่อค้นหา","Введите запрос","Escribe para buscar","Saisir une recherche","Suchbegriff eingeben"];
 Favorites=>["Favorites","收藏夹","收藏夾","รายการโปรด","Избранное","Favoritos","Favoris","Favoriten"];
 Star=>["Add to favorites","添加到收藏夹","加入收藏夾","เพิ่มในรายการโปรด","В избранное","Añadir a favoritos","Ajouter aux favoris","Zu Favoriten hinzufügen"];
 Unstar=>["Remove from favorites","取消收藏","移除收藏","ลบจากรายการโปรด","Убрать из избранного","Quitar de favoritos","Retirer des favoris","Aus Favoriten entfernen"];

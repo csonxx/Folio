@@ -1,5 +1,4 @@
-//! The on-disk index stores declarations only. Resolve uses on demand so memory
-//! and write amplification don't scale with every token in the workspace.
+//! Incremental declarations and a contentless word-to-file index.
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -10,6 +9,9 @@ use std::{
     time::UNIX_EPOCH,
 };
 use tree_sitter::{Language, Node, Parser};
+
+#[path = "index/go.rs"]
+mod go;
 
 pub static DATA_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 pub fn home() -> PathBuf {
@@ -192,8 +194,11 @@ pub fn parse(lang: &str, s: &str) -> Option<tree_sitter::Tree> {
     parser.parse(s, None)
 }
 pub fn symbols(path: &Path, s: &str) -> Vec<Hit> {
+    declarations(language(path), path, s)
+}
+fn declarations(lang: &str, path: &Path, s: &str) -> Vec<Hit> {
     let mut out = vec![];
-    if let Some(t) = parse(language(path), s) {
+    if let Some(t) = parse(lang, s) {
         walk(t.root_node(), |n| {
             if let Some(id) = decl(n) {
                 let name = text(id, s);
@@ -248,25 +253,92 @@ pub fn skip(p: &Path) -> bool {
 pub fn files(root: &Path) -> Vec<PathBuf> {
     scan(root, None)
 }
-pub fn scan(root: &Path, mut folders: Option<&mut Vec<PathBuf>>) -> Vec<PathBuf> {
-    let mut out: Vec<_> = ignore::WalkBuilder::new(root)
+// Paths are sorted component by component. A subtree occupies one contiguous range.
+pub fn subtree<'a>(paths: &'a [PathBuf], scope: Option<&Path>) -> &'a [PathBuf] {
+    let Some(dir) = scope else { return paths };
+    let start = paths.partition_point(|p| p.as_path() < dir);
+    let tail = &paths[start..];
+    &tail[..tail.partition_point(|p| p.starts_with(dir))]
+}
+
+pub fn project(path: &Path, root: &Path) -> PathBuf {
+    path.ancestors()
+        .skip(1)
+        .take_while(|p| *p != root && p.starts_with(root))
+        .find(|p| p.join(".git").exists() || p.join("go.mod").is_file())
+        .unwrap_or(root)
+        .to_owned()
+}
+
+pub fn collection(root: &Path) -> bool {
+    !root.join(".git").exists()
+        && fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && e.path().join(".git").exists())
+            .take(2)
+            .count()
+            == 2
+}
+pub fn copy_folder(p: &Path) -> bool {
+    matches!(base(p), "output" | "outputs" | "backups" | ".worktrees")
+        || base(p).ends_with("-worktrees")
+}
+
+pub fn scan(root: &Path, folders: Option<&mut Vec<PathBuf>>) -> Vec<PathBuf> {
+    let multi = collection(root);
+    let output = std::sync::Mutex::new((Vec::new(), Vec::new()));
+    let dirs = folders.is_some();
+    ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
-        .filter_entry(|e| e.depth() == 0 || !skip(e.path()))
-        .build()
-        .flatten()
-        .filter(|e| {
-            if e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) {
-                if let Some(dirs) = folders.as_deref_mut() {
-                    dirs.push(e.path().to_owned());
+        .add_custom_ignore_filename(".folioignore")
+        .threads(4)
+        .filter_entry(move |e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let p = e.path();
+            if skip(p) {
+                return false;
+            }
+            if multi && e.depth() == 1 && e.file_type().is_some_and(|t| t.is_dir()) {
+                if copy_folder(p) {
+                    return false;
+                }
+                if p.join(".git").is_file()
+                    && fs::read_to_string(p.join(".git"))
+                        .is_ok_and(|s| s.replace('\\', "/").contains("/worktrees/"))
+                {
+                    return false;
                 }
             }
-            e.file_type().is_some_and(|t| t.is_file())
+            true
         })
-        .map(|e| e.into_path())
-        .collect();
-    out.sort_unstable();
-    out
+        .build_parallel()
+        .run(|| {
+            Box::new(|entry| {
+                if let Ok(e) = entry {
+                    if e.file_type().is_some_and(|t| t.is_file()) {
+                        output.lock().unwrap().0.push(e.into_path());
+                    } else if dirs && e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) {
+                        output.lock().unwrap().1.push(e.into_path());
+                    }
+                }
+                ignore::WalkState::Continue
+            })
+        });
+    let (mut paths, dirs) = output.into_inner().unwrap();
+    if let Some(folders) = folders {
+        folders.extend(dirs);
+    }
+    paths.sort_unstable();
+    paths
+}
+// Minified bundles create enormous trees with little navigational value.
+fn bundled(path: &Path, src: &str) -> bool {
+    language(path) == "javascript" && src.len() > 32768 && src.lines().any(|l| l.len() > 32768)
 }
 pub fn stamp(p: &Path) -> Option<(i64, i64)> {
     let m = fs::metadata(p).ok()?;
@@ -287,9 +359,10 @@ impl Index {
     pub fn open(root: &Path) -> Result<Self> {
         let dir = home().join("index");
         fs::create_dir_all(&dir)?;
-        let conn = Connection::open(dir.join(format!("{}-v1.db", key(root))))?;
+        let conn = Connection::open(dir.join(format!("{}-v2.db", key(root))))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-4096;
         CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY,path TEXT UNIQUE,mtime INTEGER,size INTEGER);
+        CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts5(words, content='',contentless_delete=1,detail=none,tokenize='unicode61 tokenchars ''_''');
         CREATE TABLE IF NOT EXISTS defs(file INTEGER,name TEXT,line INTEGER,col INTEGER,detail TEXT);
         CREATE INDEX IF NOT EXISTS by_name ON defs(name COLLATE NOCASE);
         CREATE INDEX IF NOT EXISTS by_file ON defs(file);")?;
@@ -299,64 +372,159 @@ impl Index {
         })
     }
     pub fn sync(&mut self, paths: &[PathBuf]) -> Result<usize> {
+        self.update(paths, true, |_, _| {})
+    }
+
+    // A priority pass can publish a subtree without pruning the rest of the workspace.
+    pub fn update(
+        &mut self,
+        paths: &[PathBuf],
+        prune: bool,
+        mut progress: impl FnMut(usize, usize),
+    ) -> Result<usize> {
         let mut old: HashMap<String, (i64, i64, i64)> = self
             .conn
             .prepare("SELECT path,id,mtime,size FROM files")?
             .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut changed = 0;
-        let tx = self.conn.transaction()?;
-        for path in paths {
-            if grammar(language(path)).is_none() {
+        let mut jobs = Vec::new();
+        for p in paths {
+            if grammar(language(p)).is_none() {
                 continue;
             }
-            let Some((time, size)) = stamp(path) else {
+            let Some(rel) = p.strip_prefix(&self.root)?.to_str() else {
+                continue;
+            };
+            let Some((mtime, size)) = stamp(p) else {
                 continue;
             };
             if size > 8 * 1024 * 1024 {
                 continue;
             }
-            let Some(rel) = path.strip_prefix(&self.root)?.to_str() else {
-                continue;
-            };
             let prev = old.remove(rel);
-            if let Some((id, t, l)) = prev {
-                if (t, l) == (time, size) {
-                    continue;
-                }
-                tx.execute("DELETE FROM defs WHERE file=?", [id])?;
-                tx.execute("DELETE FROM files WHERE id=?", [id])?;
-            }
-            changed += 1;
-            let Ok(s) = fs::read_to_string(path) else {
+            if prev.is_some_and(|(_, t, l)| (t, l) == (mtime, size)) {
                 continue;
-            };
-            tx.execute(
-                "INSERT INTO files(path,mtime,size) VALUES(?,?,?)",
-                params![rel, time, size],
-            )?;
-            let id = tx.last_insert_rowid();
-            let mut st = tx.prepare_cached("INSERT INTO defs VALUES(?,?,?,?,?)")?;
-            for h in symbols(path, &s) {
-                st.execute(params![id, h.label, h.line, h.col, h.detail])?;
             }
+            jobs.push((p, rel, mtime, size, prev.map(|v| v.0)));
         }
-        for (id, _, _) in old.values() {
-            tx.execute("DELETE FROM defs WHERE file=?", [id])?;
-            tx.execute("DELETE FROM files WHERE id=?", [id])?;
-            changed += 1;
+        let mut removed = if prune {
+            old.into_values().map(|r| r.0).collect::<Vec<_>>()
+        } else {
+            vec![]
+        };
+        let total = jobs.len() + removed.len();
+        if total == 0 {
+            return Ok(0);
         }
-        tx.commit()?;
-        Ok(changed)
+        progress(0, total);
+        self.conn
+            .execute_batch("PRAGMA cache_size=-16384; PRAGMA wal_autocheckpoint=8192;")?;
+        let jobs = jobs.into_iter();
+        let (send, receive) = std::sync::mpsc::sync_channel(8);
+        let queue = std::sync::Mutex::new(jobs);
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(6));
+        std::thread::scope(|scope| -> Result<()> {
+            for _ in 0..workers {
+                let queue = &queue;
+                let tx = send.clone();
+                scope.spawn(move || {
+                    loop {
+                        let Some((path, rel, t, size, id)) = queue.lock().unwrap().next() else {
+                            break;
+                        };
+                        let data = fs::read_to_string(path).ok().map(|s| {
+                            if bundled(path, &s) {
+                                (vec![], String::new())
+                            } else {
+                                (declarations(language(path), Path::new(""), &s), s)
+                            }
+                        });
+                        if tx.send((rel, t, size, id, data)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(send);
+            let receive = receive;
+            let mut done = 0;
+            while done < total {
+                let tx = self.conn.transaction()?;
+                {
+                    let mut del_defs = tx.prepare_cached("DELETE FROM defs WHERE file=?")?;
+                    let mut del_words = tx.prepare_cached("DELETE FROM terms WHERE rowid=?")?;
+                    let mut del_file = tx.prepare_cached("DELETE FROM files WHERE id=?")?;
+                    let mut add =
+                        tx.prepare_cached("INSERT INTO files(path,mtime,size) VALUES(?,?,?)")?;
+                    let mut term =
+                        tx.prepare_cached("INSERT INTO terms(rowid,words) VALUES(?,?)")?;
+                    let mut def = tx.prepare_cached("INSERT INTO defs VALUES(?,?,?,?,?)")?;
+                    let mut remove = |id: i64| -> Result<()> {
+                        del_defs.execute([id])?;
+                        del_words.execute([id])?;
+                        del_file.execute([id])?;
+                        Ok(())
+                    };
+                    for _ in 0..(total - done).min(512) {
+                        done += 1;
+                        if let Some(id) = removed.pop() {
+                            remove(id)?;
+                            continue;
+                        }
+                        let (rel, t, size, id, data) = receive.recv()?;
+                        if let Some(id) = id {
+                            remove(id)?;
+                        }
+                        let Some((hits, s)) = data else { continue };
+                        add.execute(params![rel, t, size])?;
+                        let id = tx.last_insert_rowid();
+                        term.execute(params![id, s])?;
+                        for h in hits {
+                            def.execute(params![id, h.label, h.line, h.col, h.detail])?;
+                        }
+                    }
+                }
+                tx.commit()?;
+                progress(done, total);
+            }
+            Ok(())
+        })?;
+        Ok(total)
+    }
+    pub fn candidates(&self, name: &str) -> Result<Vec<PathBuf>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path FROM terms JOIN files ON files.id=terms.rowid WHERE terms MATCH ?",
+        )?;
+        let q = format!("\"{}\"", name.replace('"', "\"\""));
+        Ok(stmt
+            .query_map([q], |r| Ok(self.root.join(r.get::<_, String>(0)?)))?
+            .collect::<rusqlite::Result<_>>()?)
     }
     pub fn find(&self, q: &str, exact: bool) -> Result<Vec<Hit>> {
+        self.scoped(q, exact, None)
+    }
+    pub fn scoped(&self, q: &str, exact: bool, scope: Option<&Path>) -> Result<Vec<Hit>> {
+        let prefix = match scope {
+            Some(p) if p.starts_with(&self.root) && p != self.root => format!(
+                "{}{}",
+                p.strip_prefix(&self.root)?.display(),
+                std::path::MAIN_SEPARATOR
+            ),
+            Some(p) if !self.root.starts_with(p) => return Ok(vec![]),
+            _ => String::new(),
+        };
         let filter = if exact {
-            "name = ? COLLATE NOCASE AND name = ?1"
+            "name = ?1 COLLATE NOCASE AND name = ?1"
         } else {
-            "name LIKE ? ESCAPE '\\' ORDER BY name COLLATE NOCASE LIMIT 300"
+            "name LIKE ?1 ESCAPE '\\'"
+        };
+        let limit = if exact {
+            ""
+        } else {
+            "ORDER BY name COLLATE NOCASE LIMIT 300"
         };
         let sql = format!(
-            "SELECT path,name,line,col,detail FROM defs JOIN files ON files.id=defs.file WHERE {filter}"
+            "SELECT path,name,line,col,detail FROM defs JOIN files ON files.id=defs.file WHERE {filter} AND (?2='' OR substr(path,1,length(?2))=?2) {limit}"
         );
         let arg = if exact {
             q.to_string()
@@ -371,7 +539,7 @@ impl Index {
         Ok(self
             .conn
             .prepare_cached(&sql)?
-            .query_map([arg], |r| {
+            .query_map([arg, prefix], |r| {
                 Ok(Hit {
                     path: self.root.join(r.get::<_, String>(0)?),
                     label: r.get(1)?,
@@ -406,6 +574,11 @@ pub fn definitions(path: &Path, src: &str, at: usize, indices: &[Index]) -> Resu
     let (name, start) = word(src, at);
     if name.is_empty() {
         return Ok(vec![]);
+    }
+    if language(path) == "go" && src[..start].trim_end().ends_with('.') {
+        if let Some(found) = go::resolve(path, src, start, name, indices) {
+            return Ok(found);
+        }
     }
     let mut hits = symbols(path, src)
         .into_iter()
@@ -446,7 +619,19 @@ pub fn definitions(path: &Path, src: &str, at: usize, indices: &[Index]) -> Resu
             }
         }
     }
-    // Rank ambiguous names but keep all candidates, including other packages.
+    if let Some(root) = indices
+        .iter()
+        .map(|i| &i.root)
+        .filter(|r| path.starts_with(r))
+        .max_by_key(|r| r.components().count())
+    {
+        let dir = project(path, root);
+        if hits.iter().any(|h| h.path.starts_with(&dir)) {
+            hits.retain(|h| h.path.starts_with(&dir));
+        }
+    }
+    hits.sort_unstable_by(|a, b| (&a.path, a.line, a.col).cmp(&(&b.path, b.line, b.col)));
+    hits.dedup_by(|a, b| a.path == b.path && a.line == b.line && a.col == b.col);
     hits.sort_by_key(|h| {
         let scope = h.detail.split_once(" · ").map(|a| a.0);
         let matched = scope.is_some() && scope == ty.as_deref()
@@ -455,93 +640,170 @@ pub fn definitions(path: &Path, src: &str, at: usize, indices: &[Index]) -> Resu
     });
     Ok(hits)
 }
+#[derive(Default, Clone, Copy)]
+pub struct SearchOptions {
+    pub sensitive: bool,
+    pub regex: bool,
+    pub whole: bool,
+    pub all: bool,
+}
+
+#[cfg(test)]
 pub fn search(
     paths: &[PathBuf],
     query: &str,
     refs: bool,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Vec<Hit>> {
-    if query.is_empty() {
-        return Ok(vec![]);
-    }
-    let pattern = if refs {
-        format!(r"\b{}\b", regex::escape(query))
-    } else if let Some(expr) = query.strip_prefix("re:") {
-        expr.into()
-    } else {
-        format!("(?i){}", regex::escape(query))
-    };
-    let re = regex::Regex::new(&pattern)?;
-    let mut out = vec![];
-    for path in paths {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
+    let mut hits = vec![];
+    SearchOptions::default().stream(
+        paths.iter().map(PathBuf::as_path).collect(),
+        query,
+        refs,
+        cancel,
+        |chunk| hits.extend(chunk),
+    )?;
+    hits.sort_by_key(|h| (h.path.clone(), h.line, h.col));
+    Ok(hits)
+}
+
+impl SearchOptions {
+    pub fn stream(
+        self,
+        paths: Vec<&Path>,
+        query: &str,
+        refs: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+        mut emit: impl FnMut(Vec<Hit>),
+    ) -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        if query.is_empty() || cancel.load(Relaxed) {
+            return Ok(());
         }
-        if fs::metadata(path).map_or(true, |m| m.len() > 8 * 1024 * 1024) {
-            continue;
-        }
-        let Ok(s) = fs::read_to_string(path) else {
-            continue;
+        let expr = if refs {
+            None
+        } else {
+            query
+                .strip_prefix("re:")
+                .or_else(|| self.regex.then_some(query))
         };
-        if s.contains('\0') || !re.is_match(&s) {
-            continue;
+        let mut pattern = expr
+            .map(str::to_owned)
+            .unwrap_or_else(|| regex::escape(query));
+        if self.whole && !refs {
+            pattern = format!(r"\b(?:{pattern})\b");
         }
-        if refs {
-            if let Some(t) = parse(language(path), &s) {
-                walk(t.root_node(), |n| {
-                    if out.len() >= 500 || !ident(n) || text(n, &s) != query {
-                        return;
-                    }
-                    if n.parent().and_then(decl) == Some(n) {
-                        return;
-                    }
-                    let mut caller = n.parent();
-                    let mut label = query.to_owned();
-                    while let Some(p) = caller {
-                        if let Some(id) = decl(p) {
-                            label = format!("{} → {query}", text(id, &s));
+        let re = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(!refs && !self.sensitive && !query.starts_with("re:"))
+            .build()?;
+        let next = AtomicUsize::new(0);
+        let count = AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        std::thread::scope(|scope| {
+            for _ in 0..4.min(paths.len()) {
+                let tx = tx.clone();
+                let (next, count, paths) = (&next, &count, &paths);
+                let re = re.clone();
+                scope.spawn(move || {
+                    while !cancel.load(Relaxed) && count.load(Relaxed) < 500 {
+                        let Some(&path) = paths.get(next.fetch_add(1, Relaxed)) else {
                             break;
+                        };
+                        if !fs::metadata(path).is_ok_and(|m| m.len() <= 8 * 1024 * 1024) {
+                            continue;
                         }
-                        caller = p.parent()
+                        let Ok(s) = fs::read_to_string(path) else {
+                            continue;
+                        };
+                        if s.contains('\0') || !re.is_match(&s) || (refs && bundled(path, &s)) {
+                            continue;
+                        }
+                        let mut out = match_file(path, &s, &re, query, refs);
+                        if !out.is_empty() {
+                            let used = count.fetch_add(out.len(), Relaxed);
+                            if used >= 500 {
+                                break;
+                            }
+                            out.truncate(500 - used);
+                            if tx.send(out).is_err() {
+                                break;
+                            }
+                        }
                     }
-                    let pos = n.start_position();
-                    out.push(Hit {
-                        path: path.clone(),
-                        line: pos.row,
-                        col: pos.column,
-                        label,
-                        detail: s[n.start_byte() - pos.column..]
-                            .lines()
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .chars()
-                            .take(150)
-                            .collect(),
-                    })
                 });
             }
-        } else {
-            for (line, body) in s.lines().enumerate() {
-                if let Some(m) = re.find(body) {
-                    out.push(Hit {
-                        path: path.clone(),
-                        line,
-                        col: m.start(),
-                        label: body.trim().chars().take(150).collect(),
-                        detail: String::new(),
-                    });
-                    if out.len() >= 500 {
+            drop(tx);
+            let mut chunk = vec![];
+            let mut first = true;
+            for hits in rx {
+                chunk.extend(hits);
+                if first || chunk.len() >= 24 {
+                    emit(std::mem::take(&mut chunk));
+                    first = false;
+                }
+            }
+            if !chunk.is_empty() {
+                emit(chunk)
+            }
+        });
+        Ok(())
+    }
+}
+fn match_file(path: &Path, s: &str, re: &regex::Regex, query: &str, refs: bool) -> Vec<Hit> {
+    let mut out = vec![];
+    if refs {
+        if let Some(t) = parse(language(path), s) {
+            walk(t.root_node(), |n| {
+                if out.len() >= 500 || !ident(n) || text(n, s) != query {
+                    return;
+                }
+                if n.parent().and_then(decl) == Some(n) {
+                    return;
+                }
+                let mut caller = n.parent();
+                let mut label = query.to_owned();
+                while let Some(p) = caller {
+                    if let Some(id) = decl(p) {
+                        label = format!("{} → {query}", text(id, s));
                         break;
                     }
+                    caller = p.parent()
+                }
+                let pos = n.start_position();
+                out.push(Hit {
+                    path: path.to_owned(),
+                    line: pos.row,
+                    col: pos.column,
+                    label,
+                    detail: s[n.start_byte() - pos.column..]
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(150)
+                        .collect(),
+                })
+            });
+        }
+    } else {
+        for (line, body) in s.lines().enumerate() {
+            if let Some(m) = re.find(body) {
+                let start = body.ceil_char_boundary(m.start().saturating_sub(55));
+                out.push(Hit {
+                    path: path.to_owned(),
+                    line,
+                    col: m.start(),
+                    label: body[start..].trim().chars().take(150).collect(),
+                    detail: String::new(),
+                });
+                if out.len() >= 500 {
+                    break;
                 }
             }
         }
-        if out.len() >= 500 {
-            break;
-        }
     }
-    Ok(out)
+    out
 }
 pub fn related(path: &Path, s: &str, at: usize, imports: bool) -> Vec<Hit> {
     let mut hits = vec![];
@@ -698,5 +960,129 @@ mod more_tests {
             let target = hits.iter().find(|h| h.label == name).unwrap();
             assert!(code.lines().nth(target.line).unwrap()[target.col..].starts_with(name))
         }
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[test]
+    fn module_alias_and_chain_before_and_after_sync() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        for repo in ["copy", "active"] {
+            let p = root.join(repo);
+            fs::create_dir_all(p.join("pkg"))?;
+            fs::write(p.join("go.mod"), "module example.org/m\n")?;
+            fs::write(
+                p.join("pkg/service.go"),
+                "package pkg\ntype App struct{}\nfunc New() *App {return nil}\nfunc (a *App) Start(){}",
+            )?;
+            fs::write(
+                p.join("pkg/service_test.go"),
+                "package pkg_test\nfunc New(){}",
+            )?;
+        }
+        let main = root.join("active/main.go");
+        let src = "package main\nimport api \"example.org/m/pkg\"\nfunc main(){api.New().Start()}";
+        fs::write(&main, src)?;
+        let mut idx = Index::open(root)?;
+        for _ in 0..2 {
+            for (name, line) in [("New", 2), ("Start", 3)] {
+                let hits = definitions(
+                    &main,
+                    src,
+                    src.find(name).unwrap(),
+                    std::slice::from_ref(&idx),
+                )?;
+                assert_eq!(hits.len(), 1, "{hits:?}");
+                assert_eq!(hits[0].path, root.join("active/pkg/service.go"));
+                assert_eq!(hits[0].line, line);
+            }
+            idx.sync(&files(root))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_results_and_postings_follow_batch_commits() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let mut idx = Index::open(root)?;
+        let reader = Index::open(root)?;
+        let other = root.join("ab/old.py");
+        fs::create_dir(root.join("ab"))?;
+        fs::create_dir(root.join("a"))?;
+        fs::write(&other, "def new_name(): pass")?;
+        idx.sync(&files(root))?;
+        let p = root.join("a/main.py");
+        fs::write(&p, "def new_name(): run_test()")?;
+        idx.update(std::slice::from_ref(&p), false, |n, _| {
+            if n == 1 {
+                assert_eq!(reader.candidates("run_test").unwrap(), [p.clone()]);
+            }
+        })?;
+        assert_eq!(idx.scoped("new_", false, Some(&root.join("a")))?.len(), 1);
+        assert_eq!(idx.candidates("new_name")?.len(), 2);
+        fs::write(&p, "def other(): call_me()")?;
+        fs::remove_file(other)?;
+        idx.sync(&files(root))?;
+        assert!(idx.candidates("new_name")?.is_empty());
+        assert!(idx.candidates("run_test")?.is_empty());
+        assert_eq!(idx.candidates("call_me")?, [p]);
+        Ok(())
+    }
+
+    #[test]
+    fn isolate_collection_but_keep_explicit_roots() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        for d in [
+            "a/.git",
+            "b/.git",
+            "outputs",
+            "a/outputs",
+            "sample-worktrees",
+            "copy",
+        ] {
+            fs::create_dir_all(root.join(d))?;
+            fs::write(root.join(d).join("a.py"), "")?;
+        }
+        fs::write(
+            root.join("copy/.git"),
+            "gitdir: /example/.git/worktrees/test",
+        )?;
+        fs::write(root.join(".folioignore"), "private.py")?;
+        fs::write(root.join("private.py"), "")?;
+        assert_eq!(
+            files(root)
+                .iter()
+                .filter(|p| language(p) == "python")
+                .count(),
+            1
+        );
+        assert_eq!(files(&root.join("outputs")).len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn search_controls_and_unicode_offsets() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let p = tmp.path().join("doc.txt");
+        fs::write(&p, "HiFoo\nfoo\n人 Foo\nFooBar\n")?;
+        let mut hits = vec![];
+        SearchOptions {
+            sensitive: true,
+            whole: true,
+            regex: true,
+            all: false,
+        }
+        .stream(vec![&p], "Fo+", false, &Default::default(), |v| {
+            hits.extend(v)
+        })?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].line, hits[0].col), (2, 4));
+        Ok(())
     }
 }

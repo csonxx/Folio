@@ -2,6 +2,10 @@
 
 The CLI and window probes measure separate parts of the application. Use the same machine, source revision, and power mode to compare runs. A new Folio profile starts with no symbol database. Filesystem and system caches may still be warm.
 
+## Current measurement notes
+
+The tables below predate the v2 declaration and reference index. Use an empty `FOLIO_HOME` for a cold run. Reuse it for the warm run. With `FOLIO_METRICS=1`, the desktop emits markers for the first frame, file scan, priority project, Git and completed index. Query durations include debounce and end when hits reach the workspace model. Use a separate measurement for rendering and editor navigation. Report the scanned and indexed file counts whenever comparing versions, since the default exclusions changed.
+
 ## Local symbol index
 
 ```sh

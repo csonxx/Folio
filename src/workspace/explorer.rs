@@ -44,22 +44,39 @@ fn children(
     compact: bool,
     out: &mut Vec<Row>,
 ) {
-    let mut dirs: HashMap<&Path, Vec<(&Path, bool)>> = HashMap::new();
-    for (items, dir) in [(&snap.folders, true), (snap.paths.as_ref(), false)] {
-        for path in items {
-            if let Some(parent) = path.parent() {
-                if compact || expanded.contains(parent) {
-                    dirs.entry(parent).or_default().push((path, dir))
+    // Only visit expanded directories. Jump past each collapsed subtree in the
+    // sorted snapshot instead of rebuilding a workspace-wide map on every click.
+    let entries = |parent: &Path| {
+        let mut out = Vec::new();
+        for (items, dir) in [(&snap.folders, true), (snap.paths.as_ref(), false)] {
+            let mut paths = subtree(items, Some(parent));
+            while let Some((path, rest)) = paths.split_first() {
+                paths = rest;
+                let Ok(rel) = path.strip_prefix(parent) else {
+                    continue;
+                };
+                let Some(first) = rel.iter().next() else {
+                    continue;
+                };
+                if path.parent() == Some(parent) {
+                    out.push((path.as_path(), dir));
+                    if dir {
+                        paths = &rest[rest.partition_point(|p| p.starts_with(path))..];
+                    }
+                } else {
+                    let child = parent.join(first);
+                    paths = &rest[rest.partition_point(|p| p.starts_with(&child))..];
                 }
             }
         }
-    }
+        out
+    };
     let mut stack = vec![(root, 0, true)];
     while let Some((start, depth, dir)) = stack.pop() {
         let mut path = start;
         if depth > 0 {
             if compact && dir {
-                while let Some([(only, true)]) = dirs.get(path).map(Vec::as_slice) {
+                while let [(only, true)] = entries(path).as_slice() {
                     path = only;
                 }
             }
@@ -78,10 +95,8 @@ fn children(
                 continue;
             }
         }
-        if let Some(entries) = dirs.get(path) {
-            for &(p, is_dir) in entries.iter().rev() {
-                stack.push((p, depth + 1, is_dir));
-            }
+        for (p, is_dir) in entries(path).into_iter().rev() {
+            stack.push((p, depth + 1, is_dir));
         }
     }
 }
@@ -457,7 +472,7 @@ mod tests {
             paths: Arc::new(paths),
             marks: Default::default(),
             changes: vec![],
-            branch: String::new(),
+            ..Default::default()
         };
         let mut rows = vec![];
         let expanded = HashSet::from([root.to_owned(), inner.clone()]);
