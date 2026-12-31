@@ -8,7 +8,7 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
                 .timer(Duration::from_millis(100))
                 .await;
             if this
-                .update(cx, |s, _| !s.snapshots.is_empty() && !s.busy)
+                .update(cx, |s, _| !s.ready.is_empty() && !s.busy)
                 .unwrap_or(false)
             {
                 break;

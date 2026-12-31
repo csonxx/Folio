@@ -1,0 +1,67 @@
+<p align="center"><img src="assets/Folio.png" width="92" alt="Folio"></p>
+<h1 align="center">Folio</h1>
+<p align="center">A native code editor for reading across repositories.</p>
+
+Folio opens a workspace, keeps a local declaration index and lets you follow code without starting a language server. Use the keyboard to jump across projects, compare a file with Git or run a shell in the workspace. No account, model API or remote indexing service is required.
+
+## First run
+
+Use stable Rust 1.100 or newer. On macOS install Xcode and its Metal toolchain. Linux uses X11 or XWayland and needs Vulkan. See [desktop checks](.github/workflows/check.yml) for build dependencies.
+
+```sh
+cargo build --release --locked
+target/release/folio examples/ledger examples/ledger/internal/httpapi/balance.go
+```
+
+On macOS, run `scripts/macos.sh` for an ad hoc signed app bundle and ZIP in `dist/`. On Windows use `target\release\folio.exe`. Launch with any combination of files and folders, or add folders from the explorer. Folio remembers the workspace in your OS application data directory. Set `FOLIO_HOME` to use a different profile.
+
+Try the sample by putting the cursor on `Balance` in the call to `service.Balance(...)`. Press F12 to list declarations. Select the method on Service, then use the Back button to return to the handler. Run **LSP definition** for a type-checked answer with gopls installed.
+
+## Keyboard
+
+Use Command on macOS and Control on Windows or Linux.
+
+| Action | Shortcut |
+| --- | --- |
+| Commands | ⌘ Shift P |
+| Open folder / file | ⌘ Shift O / ⌘ O |
+| New file / save / save a copy | ⌘ N / ⌘ S / ⌘ Shift S |
+| Files / project symbols / outline | ⌘ P / ⌘ T / ⌘ Shift . |
+| Search across files | ⌘ Shift F |
+| In-file search / select next occurrence | ⌘ F / ⌘ D |
+| Local definition / possible references | F12 / Shift F12 |
+| Back / forward | ⌘ [ / ⌘ ] |
+| Toggle sidebar / split / changes | ⌘ B / ⌘ \ / ⌘ Shift G |
+| Terminal | Command or Control plus backtick |
+| Zoom in / out / reset | ⌘ + / ⌘ - / ⌘ 0 |
+
+Use the language icon in the title bar to choose English (default), 简体中文, 繁體中文, ไทย, Русский, Español, Français or Deutsch. The command palette also accepts English names in every locale. Platform dialogs and third-party widgets can follow the system locale or fall back to English.
+
+## Navigation
+
+* Go, Python, Dart, Rust, JavaScript, TypeScript and TSX have local parsing. Tree-sitter extracts declaration names, owners, positions and short signatures. SQLite stores them per workspace. Symbols use prefix matching. Files use fuzzy matching. Text search accepts literals or `re:` followed by a regular expression.
+* The local engine ranks Go methods using receiver and constructor hints. References are identifier matches in parsed source, including possible namesakes. Calls and imports are syntax-based views. Local results are candidates, not proof of a type relationship. Results from other files reflect their saved contents.
+* The three LSP commands request definitions, implementations or references from an installed server on PATH. Each request starts a fresh process and reaps it on completion or timeout. The first request can take several seconds. Open only trusted projects with these commands, a shell or Git branch switching.
+* Optional servers are `gopls`, `basedpyright-langserver`, `dart`, `rust-analyzer` and `typescript-language-server`. A server can decline an unsupported request.
+* The index follows ignore files and skips common output trees. Source files above 8 MiB are skipped for search and indexing. Files above 2 MiB open without syntax highlighting. Files above 16 MiB show a read-only prefix of 1 MiB. Text must be UTF-8.
+
+## Editing and review
+
+Open two tabs to split. Select **Changes** to list Git changes, then **File diff** for a comparison of the saved file against HEAD. **Restore current change from HEAD** applies the change under the cursor to the buffer only. Undo or review before saving. **Line history**, **Switch branch** and **Open Git worktree** use the system Git installation. The terminal runs your shell in the selected folder. Hiding the terminal leaves the process running. Use **Close terminal** to end it.
+
+Folio keeps unsaved drafts locally, outside the repository. When another tool changes an open file, clean buffers reload. Save a copy before discarding a conflicted buffer. Folio doesn't merge conflicts. Drafts, session paths and the index are stored as plaintext on your device.
+
+## CLI and verification
+
+```sh
+cargo test --locked
+cargo test --locked -- --ignored   # requires gopls
+target/release/folio --smoke        # requires a desktop
+target/release/folio --index examples/ledger
+target/release/folio --symbols examples/ledger Balance
+python3 scripts/perf.py examples/ledger --million
+```
+
+Build with `--no-default-features` to omit the desktop. Run `folio --mcp /absolute/project` as a local stdio server. Its only tool, `symbols`, takes a string `prefix` and returns relative paths with zero-based rows and byte columns. The client receives source signatures. Only connect a client you trust.
+
+The [design brief](docs/design.md) and [concept image](docs/concept.png) describe the initial visual direction.

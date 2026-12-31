@@ -170,12 +170,13 @@ impl Workspace {
                                     )
                                 } else {
                                     let h = s.hits.get(i)?;
-                                    let compact = matches!(mode, Language | Commands | Changes);
+                                    let compact =
+                                        matches!(mode, Language | Commands | Changes | Branches);
                                     let desc = if compact {
                                         h.detail.clone()
                                     } else {
                                         let rel = relative_path(&h.path, &s.roots);
-                                        if mode == Files || mode == Remove {
+                                        if matches!(mode, Files | Remove | Worktrees) {
                                             rel
                                         } else {
                                             format!("{}:{}  {}", rel, h.line + 1, h.detail)
@@ -478,6 +479,9 @@ impl Render for Workspace {
                         |d| d.child(self.welcome(cx)),
                     )),
             )
+            .when(self.terminal_visible, |d| {
+                d.when_some(self.shell.clone(), |d, shell| d.child(shell))
+            })
             .child(
                 row()
                     .h(px(26.))
@@ -502,12 +506,12 @@ impl Render for Workspace {
                             row()
                                 .gap_1()
                                 .text_color(dim)
-                                .child(icon(if self.roots.len() == self.snapshots.len() {
+                                .child(icon(if self.roots.len() == self.ready.len() {
                                     "check"
                                 } else {
                                     "loader"
                                 }))
-                                .child(self.t(if self.roots.len() == self.snapshots.len() {
+                                .child(self.t(if self.roots.len() == self.ready.len() {
                                     Indexed
                                 } else {
                                     Indexing

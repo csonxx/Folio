@@ -1,5 +1,8 @@
 name: Desktop checks
 on: [push, pull_request]
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -10,18 +13,31 @@ jobs:
         os: [macos-latest, ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libxkbcommon-x11-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev libxcb-render0-dev libvulkan-dev libfontconfig-dev libwayland-dev libasound2-dev
-      - run: cargo test --locked --release
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Test desktop
+        shell: bash
+        run: |
+          if ! cargo test --locked --release --message-format=short > build.log 2>&1; then
+            tail -60 build.log
+            grep -Ei 'error|failed|panicked|assertion|undefined symbol' build.log | tail -10 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
+          tail -20 build.log
       - if: runner.os == 'macOS'
         run: scripts/macos.sh
       - if: runner.os != 'macOS'
         run: cargo build --release --locked
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: Folio-${{ runner.os }}
           path: |

@@ -445,7 +445,12 @@ pub fn definitions(path: &Path, src: &str, at: usize, indices: &[Index]) -> Resu
     });
     Ok(hits)
 }
-pub fn search(paths: &[PathBuf], query: &str, refs: bool) -> Result<Vec<Hit>> {
+pub fn search(
+    paths: &[PathBuf],
+    query: &str,
+    refs: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<Hit>> {
     if query.is_empty() {
         return Ok(vec![]);
     }
@@ -459,6 +464,9 @@ pub fn search(paths: &[PathBuf], query: &str, refs: bool) -> Result<Vec<Hit>> {
     let re = regex::Regex::new(&pattern)?;
     let mut out = vec![];
     for path in paths {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
         if fs::metadata(path).map_or(true, |m| m.len() > 8 * 1024 * 1024) {
             continue;
         }
@@ -635,5 +643,50 @@ mod tests {
         idx.sync(&[])?;
         assert!(idx.find("Test", true)?.is_empty());
         Ok(())
+    }
+}
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    #[test]
+    fn ignore_and_cancel() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join(".gitignore"), "ignored.go\n")?;
+        fs::write(root.path().join("ignored.go"), "package app")?;
+        fs::write(
+            root.path().join("a.go"),
+            "package app\nfunc Hello(){}\nfunc Run(){ Hello() } // Hello",
+        )?;
+        let files = files(root.path());
+        assert_eq!(files.len(), 2);
+        assert!(search(&files, "Hello", false, &AtomicBool::new(true))?.is_empty());
+        let r = search(&files, "Hello", true, &AtomicBool::new(false))?;
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].label, "Run → Hello");
+        assert_eq!(
+            search(&files, "re:H.llo", false, &AtomicBool::new(false))?.len(),
+            2
+        );
+        assert!(search(&files, "re:[", false, &AtomicBool::new(false)).is_err());
+        Ok(())
+    }
+    #[test]
+    fn symbols_are_byte_addressable() {
+        for (file, code, name) in [
+            ("a.go", "package x\nfunc 世界() {}", "世界"),
+            (
+                "a.py",
+                "class Тест:\n    def выполнить(self): pass",
+                "выполнить",
+            ),
+            ("a.dart", "class Wallet { void debit(int n) {} }", "debit"),
+            ("a.tsx", "export function Card(){return <b/>}", "Card"),
+            ("a.rs", "struct A; impl A { fn write(&self){} }", "write"),
+        ] {
+            let hits = symbols(Path::new(file), code);
+            let target = hits.iter().find(|h| h.label == name).unwrap();
+            assert!(code.lines().nth(target.line).unwrap()[target.col..].starts_with(name))
+        }
     }
 }

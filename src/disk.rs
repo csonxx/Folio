@@ -95,6 +95,11 @@ pub fn git(root: &Path, args: &[&str], path: Option<&Path>) -> Result<String> {
     Ok(String::from_utf8_lossy(&result.stdout).into_owned())
 }
 pub fn changes(root: &Path) -> Vec<Hit> {
+    let Ok(top) = git(root, &["rev-parse", "--show-toplevel"], None) else {
+        return Vec::new();
+    };
+    let top = Path::new(top.trim_end_matches(['\n', '\r']));
+
     git(
         root,
         &[
@@ -112,7 +117,7 @@ pub fn changes(root: &Path) -> Vec<Hit> {
     .split_terminator('\0')
     .filter_map(|item| {
         let rel = item.get(3..)?;
-        let path = root.join(rel);
+        let path = top.join(rel);
         Some(Hit {
             path,
             label: item.into(),
@@ -134,4 +139,120 @@ mod tests {
         assert_eq!(read(&p)?.0, "other");
         Ok(())
     }
+}
+
+pub fn git_choices(root: &Path, worktrees: bool) -> Result<Vec<Hit>> {
+    if worktrees {
+        Ok(git(root, &["worktree", "list", "--porcelain", "-z"], None)?
+            .split('\0')
+            .filter_map(|v| v.strip_prefix("worktree "))
+            .map(|p| Hit::file(p.into()))
+            .collect())
+    } else {
+        Ok(git(
+            root,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+            None,
+        )?
+        .lines()
+        .map(|label| Hit {
+            path: root.into(),
+            label: label.to_owned(),
+            ..Default::default()
+        })
+        .collect())
+    }
+}
+pub fn head_text(path: &Path) -> Result<String> {
+    let spec = format!("HEAD:./{}", crate::index::base(path));
+    git(
+        path.parent().unwrap(),
+        &["show", "--no-textconv", &spec],
+        None,
+    )
+}
+pub fn restore_edit(old: &str, new: &str, line: usize) -> Option<(std::ops::Range<usize>, String)> {
+    let diff = similar::TextDiff::from_lines(old, new);
+    let bytes = |body: &str, i: usize| {
+        body.split_inclusive('\n')
+            .take(i)
+            .map(str::len)
+            .sum::<usize>()
+    };
+    for op in diff.ops() {
+        if op.tag() == similar::DiffTag::Equal {
+            continue;
+        }
+        let range = op.new_range();
+        if range.contains(&line)
+            || range.is_empty()
+                && (line == range.start
+                    || range.start == new.lines().count() && line + 1 == range.start)
+        {
+            let src = op.old_range();
+            return Some((
+                bytes(new, range.start)..bytes(new, range.end),
+                old[bytes(old, src.start)..bytes(old, src.end)].to_owned(),
+            ));
+        }
+    }
+    None
+}
+#[test]
+fn reverse_one_hunk() {
+    let mut s = "one\n中文\nthree\nfour\n".to_owned();
+    let (range, text) = restore_edit("one\ntwo\nthree\n", &s, 1).unwrap();
+    s.replace_range(range, &text);
+    assert_eq!(s, "one\ntwo\nthree\nfour\n");
+}
+#[test]
+fn first_last_and_missing_newline() {
+    for (old, new, line) in [
+        ("α\nβ", "β", 0),
+        ("z\n", "z\nx", 1),
+        ("z\nx", "z\n", 1),
+        ("q", "", 0),
+        ("a\nс", "a\nс\n", 1),
+    ] {
+        let (range, text) = restore_edit(old, new, line).unwrap();
+        let mut output = new.to_owned();
+        output.replace_range(range, &text);
+        assert_eq!(output, old);
+    }
+}
+#[test]
+fn git_with_spaces() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let canonical = d.path().canonicalize()?;
+    let root = canonical.as_path();
+    git(root, &["init", "-q"], None)?;
+    let dir = root.join("sub dir");
+    fs::create_dir(&dir)?;
+    let p = dir.join("file a.txt");
+    fs::write(&p, "hi\n")?;
+    git(root, &["add", "."], None)?;
+    git(
+        root,
+        &[
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "test",
+        ],
+        None,
+    )?;
+    fs::write(&p, "changed\n")?;
+    assert_eq!(head_text(&p)?, "hi\n");
+    assert_eq!(changes(root)[0].path, p);
+    assert_eq!(changes(&dir)[0].path, p);
+    assert_eq!(git_choices(root, false)?.len(), 1);
+    assert_eq!(git_choices(root, true)?.len(), 1);
+    Ok(())
 }

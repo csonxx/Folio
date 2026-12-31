@@ -12,12 +12,21 @@ fn fuzzy(needle: &str, path: &str) -> Option<usize> {
     Some(score + tail.len() / 4)
 }
 impl Workspace {
-    pub(super) fn filter(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn cancel_query(&mut self) {
         self.seq += 1;
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.cancelled = Default::default();
+        self.busy = false;
+    }
+
+    pub(super) fn filter(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_query();
         let seq = self.seq;
         self.selected = 0;
         self.scroll = UniformListScrollHandle::new();
         let mode = self.mode;
+        let cancelled = self.cancelled.clone();
         let query = self.query.read(cx).value().to_string();
         let q = query.to_lowercase();
         self.hits.clear();
@@ -71,6 +80,14 @@ impl Workspace {
                     .cloned()
                     .collect()
             }
+            Worktrees | Branches => {
+                if let Some(root) = self.root() {
+                    match disk::git_choices(&root, mode == Worktrees) {
+                        Ok(hits) => self.hits = hits,
+                        Err(e) => self.error(e),
+                    }
+                }
+            }
             Remove => self.hits = roots.into_iter().map(Hit::file).collect(),
             Explorer => {}
             _ => {
@@ -122,7 +139,7 @@ impl Workspace {
                                 }
                             } else if mode == Search {
                                 for ps in paths {
-                                    hits.extend(search(&ps, &query, false)?);
+                                    hits.extend(search(&ps, &query, false, &cancelled)?);
                                 }
                             } else if let Some((p, rope, at)) = arg {
                                 let s = rope.to_string();
@@ -138,7 +155,7 @@ impl Workspace {
                                     Refs => {
                                         let name = word(&s, at).0;
                                         for ps in paths {
-                                            hits.extend(search(&ps, name, true)?);
+                                            hits.extend(search(&ps, name, true, &cancelled)?);
                                         }
                                     }
                                     Precise | Impl | FindRefs => {
@@ -192,9 +209,38 @@ impl Workspace {
         if mode == Language {
             self.lang = h.line;
             gpui_kit::component::set_locale(LANGS[self.lang].0);
+        } else if mode == Worktrees {
+            self.add(h.path);
+        } else if mode == Branches {
+            if self
+                .tabs
+                .iter()
+                .any(|t| t.dirty && t.path.starts_with(&h.path))
+            {
+                self.info = self.t(Unsaved).into();
+            } else {
+                self.busy = true;
+                cx.spawn_in(w, async move |this, cx| {
+                    let dir = h.path.clone();
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { disk::git(&h.path, &["switch", "--", &h.label], None) })
+                        .await;
+                    let _ = this.update(cx, |s, cx| {
+                        s.busy = false;
+                        if let Err(e) = result {
+                            s.error(e)
+                        }
+                        let _ = s.events.try_send(dir);
+                        cx.notify()
+                    });
+                })
+                .detach();
+            }
         } else if mode == Remove {
             self.roots.retain(|p| p != &h.path);
             self.snapshots.remove(&h.path);
+            self.ready.remove(&h.path);
             self.watchers.remove(&h.path);
             self.rebuild();
         } else {
@@ -255,7 +301,7 @@ impl Workspace {
         cx.notify()
     }
     pub(super) fn action(&mut self, m: Msg, w: &mut Window, cx: &mut Context<Self>) {
-        self.seq += 1;
+        self.cancel_query();
         self.busy = false;
         self.info.clear();
         match m {
@@ -396,28 +442,68 @@ impl Workspace {
                 self.light = !self.light;
                 theme(self.light, cx);
             }
+            StopShell => {
+                self.terminal_visible = false;
+                self.shell = None;
+                self.refocus(w, cx);
+            }
+            Restore => {
+                if let Some(tab) = self.current().filter(|t| !t.large && !t.conflict) {
+                    let path = tab.path.clone();
+                    let editor = tab.editor.clone();
+                    let loc = tab.location(cx);
+                    let text = editor.read(cx).text().clone();
+                    cx.spawn_in(w, async move |this, cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let new = text.to_string();
+                                let previous = disk::head_text(&path)?.replace("\r\n", "\n");
+                                anyhow::Ok((
+                                    disk::hash(&new),
+                                    disk::restore_edit(&previous, &new, loc.line),
+                                ))
+                            })
+                            .await;
+                        let _ = this.update_in(cx, |s, w, cx| {
+                            if s.current().is_none_or(|t| t.editor != editor || t.conflict) {
+                                return;
+                            }
+                            match result {
+                                Ok((hash, Some(edit)))
+                                    if disk::hash(&editor.read(cx).value()) == hash =>
+                                {
+                                    editor.update(cx, |e, cx| e.replace_ranges([edit], w, cx))
+                                }
+                                Ok(_) => s.info = s.t(Empty).into(),
+                                Err(e) => s.error(e),
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
             Terminal => {
-                if let Some(dir) = self
-                    .root()
-                    .or_else(|| self.current()?.path.parent().map(PathBuf::from))
-                {
-                    let mut c = std::process::Command::new(if cfg!(target_os = "macos") {
-                        "open"
-                    } else if cfg!(windows) {
-                        "wt.exe"
-                    } else {
-                        "x-terminal-emulator"
-                    });
-                    if cfg!(target_os = "macos") {
-                        c.args(["-a", "Terminal"]).arg(&dir);
-                    } else if cfg!(windows) {
-                        c.arg("-d").arg(&dir);
-                    }
-                    match c.current_dir(dir).spawn() {
-                        Ok(mut child) => {
-                            std::thread::spawn(move || child.wait());
+                if self.terminal_visible {
+                    self.terminal_visible = false;
+                    self.refocus(w, cx);
+                } else {
+                    if self.shell.is_none() {
+                        let dir = self
+                            .root()
+                            .or_else(|| self.current()?.path.parent().map(PathBuf::from))
+                            .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().into()));
+                        if let Some(dir) = dir {
+                            match terminal::Shell::start(dir, w, cx) {
+                                Ok(t) => self.shell = Some(t),
+                                Err(e) => self.error(e),
+                            }
                         }
-                        Err(e) => self.error(e),
+                    }
+                    if let Some(t) = &self.shell {
+                        t.read(cx).focus.focus(w, cx);
+                        self.terminal_visible = true;
                     }
                 }
             }
@@ -515,7 +601,7 @@ impl Workspace {
         }) {
             self.action(*cmd, w, cx)
         } else if key == "escape" && self.mode != Explorer {
-            self.seq += 1;
+            self.cancel_query();
             self.mode = Explorer;
             self.refocus(w, cx);
             cx.notify()

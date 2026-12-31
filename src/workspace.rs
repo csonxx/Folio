@@ -19,7 +19,9 @@ use std::{
 };
 
 mod commands;
+mod navigation;
 mod smoke;
+mod terminal;
 mod view;
 const SHORTCUTS: &[(Msg, &str)] = &[
     (Open, "⇧O"),
@@ -41,6 +43,10 @@ const SHORTCUTS: &[(Msg, &str)] = &[
     (Changes, "⇧G"),
     (Diff, ""),
     (Blame, ""),
+    (Restore, ""),
+    (Worktrees, ""),
+    (Branches, ""),
+    (StopShell, ""),
     (Terminal, "`"),
     (Split, "\\"),
     (Explorer, "B"),
@@ -129,11 +135,15 @@ pub struct Workspace {
     selected: usize,
     scroll: UniformListScrollHandle,
     seq: u64,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    ready: HashSet<PathBuf>,
     info: String,
     busy: bool,
     focus: FocusHandle,
     icon: Arc<Image>,
     pending: HashSet<PathBuf>,
+    shell: Option<Entity<terminal::Shell>>,
+    terminal_visible: bool,
     zoom: f32,
 }
 pub fn theme(light: bool, cx: &mut App) {
@@ -229,6 +239,8 @@ impl Workspace {
             hits: vec![],
             selected: 0,
             seq: 0,
+            cancelled: Default::default(),
+            ready: HashSet::new(),
             scroll: UniformListScrollHandle::new(),
             info: String::new(),
             busy: false,
@@ -238,6 +250,8 @@ impl Workspace {
                 include_bytes!("../assets/mark.png").to_vec(),
             )),
             pending: HashSet::new(),
+            shell: None,
+            terminal_visible: false,
             zoom: 14.,
         };
         cx.subscribe_in(&query, w, |this, _, ev: &InputEvent, w, cx| match ev {
@@ -263,37 +277,59 @@ impl Workspace {
                         continue;
                     };
                     let dir = root.clone();
-                    let result = cx
+                    let paths = cx
+                        .background_executor()
+                        .spawn(async move { Arc::new(files(&dir)) })
+                        .await;
+                    let Ok(true) = this.update_in(cx, |s, w, cx| {
+                        if !s.roots.contains(&root) {
+                            return false;
+                        }
+                        let snapshot =
+                            s.snapshots.entry(root.clone()).or_insert_with(|| Snapshot {
+                                paths: Arc::new(vec![]),
+                                branch: String::new(),
+                                changes: vec![],
+                            });
+                        let changed = paths != snapshot.paths;
+                        snapshot.paths = paths.clone();
+                        if changed {
+                            s.rebuild();
+                            if s.mode == Files {
+                                s.filter(w, cx)
+                            }
+                        }
+                        s.ready.remove(&root);
+                        cx.notify();
+                        true
+                    }) else {
+                        continue;
+                    };
+                    let dir = root.clone();
+                    let (res, branch, changes) = cx
                         .background_executor()
                         .spawn(async move {
-                            let paths = files(&dir);
+                            let res = Index::open(&dir).and_then(|mut i| i.sync(&paths));
                             let branch = disk::git(&dir, &["branch", "--show-current"], None)
                                 .unwrap_or_default()
                                 .trim()
                                 .to_string();
-                            let changes = disk::changes(&dir);
-                            let res = Index::open(&dir).and_then(|mut i| i.sync(&paths));
-                            (
-                                Snapshot {
-                                    paths: Arc::new(paths),
-                                    changes,
-                                    branch,
-                                },
-                                res,
-                            )
+                            (res, branch, disk::changes(&dir))
                         })
                         .await;
                     if this
                         .update_in(cx, |s, w, cx| {
-                            if !s.roots.contains(&root) {
+                            let Some(snapshot) = s.snapshots.get_mut(&root) else {
                                 return;
-                            }
-                            if let Err(e) = result.1 {
+                            };
+                            snapshot.branch = branch;
+                            snapshot.changes = changes;
+                            if let Err(e) = res {
                                 s.error(e)
+                            } else {
+                                s.ready.insert(root);
                             }
-                            s.snapshots.insert(root, result.0);
-                            s.rebuild();
-                            if matches!(s.mode, Changes | Symbols | Files) {
+                            if matches!(s.mode, Changes | Symbols) {
                                 s.filter(w, cx)
                             }
                             cx.notify();
@@ -354,6 +390,7 @@ impl Workspace {
         }
         let tx = self.events.clone();
         let dir = root.clone();
+        let storage = home();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if let Ok(e) = event {
                 if matches!(e.kind, notify::EventKind::Access(_)) {
@@ -361,7 +398,7 @@ impl Workspace {
                 }
                 if e.paths.iter().any(|p| {
                     p.strip_prefix(&dir).is_ok_and(|r| !r.ancestors().any(skip))
-                        && !p.starts_with(home())
+                        && !p.starts_with(&storage)
                 }) {
                     let _ = tx.try_send(dir.clone());
                 }
@@ -438,6 +475,9 @@ impl Workspace {
         }
     }
     fn select(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.active != Some(i) {
+            self.cancel_query();
+        }
         self.active = Some(i);
         self.info.clear();
         self.preview = None;
@@ -472,15 +512,20 @@ impl Workspace {
             } else {
                 language(&p)
             };
+            let weak = cx.weak_entity();
             let editor = cx.new(|cx| {
-                EditorState::new(w, cx)
+                let mut editor = EditorState::new(w, cx)
                     .language(lang)
                     .line_number(true)
                     .match_brackets(true)
                     .folding(true)
                     .indent_guides(true)
                     .soft_wrap(false)
-                    .default_value(value)
+                    .default_value(value);
+                if lang != "text" {
+                    navigation::attach(&mut editor, self.roots.clone(), lang, weak, p.clone());
+                }
+                editor
             });
             let events = cx.subscribe_in(&editor, w, |s, editor, event: &InputEvent, _, cx| {
                 let Some(i) = s.tabs.iter().position(|t| &t.editor == editor) else {
