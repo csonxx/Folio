@@ -1,0 +1,30 @@
+name: Desktop checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libxkbcommon-x11-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev libxcb-render0-dev libvulkan-dev libfontconfig-dev libwayland-dev libasound2-dev
+      - run: cargo test --locked --release
+      - if: runner.os == 'macOS'
+        run: scripts/macos.sh
+      - if: runner.os != 'macOS'
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Folio-${{ runner.os }}
+          path: |
+            dist/*.zip
+            target/release/folio.exe
+            target/release/folio
