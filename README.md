@@ -23,7 +23,7 @@ Try the sample by putting the cursor on `Balance` in the call to `service.Balanc
 
 ## Explorer
 
-The left rail switches between Explorer, Search, Changes, Project symbols and Favorites. Click the active icon again to hide its panel. Drag the divider to resize it or double-click to restore 250 px. Use Settings at the bottom for language, appearance and compact folders.
+The left rail switches between Explorer, Search, Changes and Favorites. Click the active icon again to hide its panel. Drag the divider to resize it or double-click to restore 250 px. Use Settings at the bottom for language, appearance and compact folders.
 
 * Expand projects independently. Click a folder to make it the target for the new file and folder buttons. The third button adds another workspace folder.
 * Hover a row and click the star to pin it. Right-click for file actions, path copying and reveal in the system file manager. Right-click a project heading to remove the project from this workspace.
@@ -52,16 +52,20 @@ Use the language icon in the title bar to choose English (default), 简体中文
 
 ## Searching a workspace
 
-- Open **Files** with ⌘ P and type a partial filename or path. Append a line number such as `main.go:42`. Use ↑ or ↓ to move through results and Enter to jump.
-- Open **Project symbols** with ⌘ T and enter a declaration prefix. Results show a file and line. Hover to see the full path and signature.
-- Open **Search in files** with ⌘ Shift F. The second field takes comma-separated globs such as `*.go, !**/*_test.go`. Toggle **Aa** for case, **‘ab’** for whole words and `.*` for regex. The legacy `re:` prefix enables case-sensitive regex. Use ⌘ F to search the current file and ⌘ Option F on Mac or Ctrl H elsewhere for replacement.
+The Search panel has three tabs. Click a tab to keep the current query as you switch modes.
+
+- Open **Files** with ⌘ P and type a partial filename. Include a slash to match a path. Append a line number such as `main.go:42`. Use ↑ or ↓ to move through results and Enter to jump.
+- Open **Symbols** with ⌘ T and enter a declaration prefix. Toggle **Functions** to limit matches to functions and methods. Results show a file and line. Hover to see the full path and signature.
+- Open **Text** with ⌘ Shift F. The second field takes comma-separated globs such as `*.go, !**/*_test.go`. Toggle **Aa** for case, **‘ab’** for whole words and `.*` for regex. The legacy `re:` prefix enables case-sensitive regex. Use ⌘ F to search the current file and ⌘ Option F on Mac or Ctrl H elsewhere for replacement.
 - The scope switch starts at the active Git checkout or Go module. Click it to include all open projects. Without an active project the search spans the workspace. Text search shows one entry per matching line, up to 500. Possible references and file results also stop at 500. Symbol results stop at 300.
 - When a folder contains multiple top-level Git repositories, Changes aggregates their status. To reduce duplicate results, the scan skips top-level linked worktrees and the collection folders `output`, `outputs`, `backups`, `.worktrees` and `*-worktrees`. Open a skipped project directly to include it. Add project-specific exclusions to `.folioignore` using Git ignore syntax.
 
 ## Navigation
 
 * Go, Python, Dart, Rust, JavaScript, TypeScript and TSX have local parsing. Tree-sitter extracts declaration names, owners, positions and short signatures. SQLite stores them per workspace. Symbols use prefix matching. Files use fuzzy matching. Text search accepts literals or `re:` followed by a regular expression.
-* The active module is indexed first and committed batches become searchable during the scan. A contentless SQLite FTS5 index narrows reference candidates before syntax checks. Local Go selectors can follow module imports and aliases on disk before indexing finishes. Methods use receiver and constructor hints. References are identifier matches in parsed source, including possible namesakes. Calls and imports are syntax-based views. Local results are candidates, not proof of a type relationship. Results from other files reflect their saved contents.
+* On startup the desktop restores tab paths, loads the active buffer and lists only expanded directories. Opening another tab loads its contents. Closing it releases its editor. Opening a source file warms its declarations on disk. Go also warms up to four files from each of eight directly imported local packages, with a combined 1 MiB limit for imports.
+* Files lists paths on demand. Text reads files on demand. Neither builds a project index. Entering a symbol prefix or requesting references starts an incremental index for the selected scope. Committed batches become searchable during indexing. Closing the search panel cancels pending work while retaining committed data. The CLI --index command still indexes the whole selected folder.
+* A contentless SQLite FTS5 index narrows reference candidates before syntax checks. Local Go selectors can follow module imports and aliases on disk before indexing finishes. Methods use receiver and constructor hints. References are identifier matches in parsed source, including possible namesakes. Calls and imports are syntax-based views. Local results are candidates, not proof of a type relationship. Results from other files reflect their saved contents.
 * The three LSP commands request definitions, implementations or references from an installed server on PATH. Each request starts a fresh process and reaps it on completion or timeout. The first request can take several seconds. Open only trusted projects with these commands, a shell or Git branch switching.
 * Optional servers are `gopls`, `basedpyright-langserver`, `dart`, `rust-analyzer` and `typescript-language-server`. A server can decline an unsupported request. On macOS, apps started from Finder may have a different PATH. To use a server from your shell environment, run `dist/Folio.app/Contents/MacOS/Folio /path/to/project` from that shell.
 * The index follows ignore files and skips common output trees. Source files above 8 MiB are skipped for search and indexing. JavaScript bundles with lines longer than 32 KiB stay available to text search and are skipped by declaration and reference indexing. Files above 2 MiB open without syntax highlighting. Files above 16 MiB show a read-only prefix of 1 MiB. Text must be UTF-8.
@@ -70,7 +74,7 @@ Use the language icon in the title bar to choose English (default), 简体中文
 
 Open two tabs to split. Select **Changes** to list Git changes, then **File diff** for a comparison of the saved file against HEAD. **Restore current change from HEAD** applies the change under the cursor to the buffer only. Undo or review before saving. **Line history**, **Switch branch** and **Open Git worktree** use the system Git installation. The terminal runs your shell in the selected folder. Hiding the terminal leaves the process running. Use **Close terminal** to end it.
 
-Folio keeps unsaved drafts locally, outside the repository. When another tool changes an open file, clean buffers reload. Save a copy before discarding a conflicted buffer. Folio doesn't merge conflicts. Drafts, session paths and the index are stored as plaintext on your device. The index includes token vocabulary and file associations. Switching to the v2 index creates a new cache and leaves old v1 caches intact.
+Folio keeps unsaved drafts locally, outside the repository. When another tool changes an open file, clean buffers reload. Save a copy before discarding a conflicted buffer. Folio doesn't merge conflicts. Drafts, session paths and the index are stored as plaintext on your device. The index includes token vocabulary and file associations. The v3 index stores function metadata in a new cache. Previous cache files remain on disk.
 
 ## CLI and verification
 

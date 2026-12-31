@@ -35,9 +35,9 @@ python3 scripts/desktop_perf.py --idle 10 --million
 python3 scripts/desktop_perf.py --idle 10 --million --ten
 ```
 
-The desktop probe starts a separate native process with a temporary workspace and measures launch to the first frame callback. Polling and process scheduling add overhead. It samples RSS with ps and takes its final reading two seconds after indexing. This is process resident memory, not private allocations or total system memory. It does not cover optional language servers. Run the probe on a graphical desktop with the default build features.
+The desktop probe starts a separate native process with a temporary workspace and measures launch to the first frame callback. Polling and process scheduling add overhead. It samples RSS with ps and takes its final reading two seconds after the first frame and initial directory listings. The desktop loads the active buffer and warms a limited set of declarations. Opening a workspace no longer schedules a full index. Use the CLI probe above to measure full indexing. This is process resident memory, not private allocations or total system memory. It does not cover optional language servers. Run the probe on a graphical desktop with the default build features.
 
-### Folio 0.1.0 on Apple M4
+### Earlier Folio 0.1.0 baseline on Apple M4 (automatic indexing)
 
 Single runs of the packaged arm64 binary with a fresh profile and no language server. The million-line cases open one file. The ten folders divide the same 1,000 files between them, with 100 files per folder. Idle CPU is the process CPU time delta over ten seconds as a percentage of one core. The short sampling interval and timer precision limit the accuracy of small values.
 

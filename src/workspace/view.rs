@@ -125,6 +125,7 @@ impl Workspace {
                     CaseSensitive => opt.sensitive = !opt.sensitive,
                     WholeWord => opt.whole = !opt.whole,
                     RegexMode => opt.regex = !opt.regex,
+                    Functions => s.functions_only = !s.functions_only,
                     _ => opt.all = !opt.all,
                 }
                 s.filter(w, cx)
@@ -157,6 +158,7 @@ impl Workspace {
         let mode = self.mode;
         let dim = cx.theme().muted_foreground;
         let n = self.hits.len();
+        let search = matches!(mode, Search | Files | Symbols);
         let panel = col()
             .flex_shrink_0()
             .h_full()
@@ -179,10 +181,63 @@ impl Workspace {
                             .pl_1()
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.t(mode).to_uppercase()),
+                            .child(
+                                self.t(if search { SearchPanel } else { mode })
+                                    .to_uppercase(),
+                            ),
                     )
                     .child(self.button(Explorer, "x", cx)),
             )
+            .when(search, |d| {
+                let accent = rgb(if self.light { 0xbb4016 } else { 0xff8054 });
+                d.child(
+                    row()
+                        .mx_2()
+                        .mb_2()
+                        .h(px(29.))
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .children(
+                            [(Files, FileTab), (Symbols, SymbolTab), (Search, ContentTab)]
+                                .into_iter()
+                                .map(|(target, label)| {
+                                    let tip = format!(
+                                        "{}  {}",
+                                        self.t(target),
+                                        SHORTCUTS
+                                            .iter()
+                                            .find(|(m, _)| *m == target)
+                                            .map(|(_, k)| self.shortcut(target, k))
+                                            .unwrap_or_default()
+                                    );
+                                    row()
+                                        .id(("search-mode", target as usize))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .text_color(dim)
+                                        .when(mode == target, |d| {
+                                            d.text_color(accent)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .border_b_2()
+                                                .border_color(accent)
+                                        })
+                                        .hover(|d| d.bg(rgba(0x88888818)))
+                                        .child(div().truncate().child(self.t(label)))
+                                        .tooltip(move |w, cx| {
+                                            Tooltip::new(tip.clone()).build(w, cx)
+                                        })
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            s.switch_search(target, w, cx)
+                                        }))
+                                }),
+                        ),
+                )
+            })
             .when(filterable(mode), |d| {
                 d.child(div().px_2().pb_2().child(Input::new(&self.query)))
             })
@@ -203,6 +258,18 @@ impl Workspace {
                     .gap_1()
                     .flex_shrink_0()
                     .text_color(dim)
+                    .when(mode == Symbols, |r| {
+                        r.child(self.search_toggle(
+                            Functions,
+                            format!(
+                                "{}{}",
+                                if self.functions_only { "✓ " } else { "□ " },
+                                self.t(Functions)
+                            ),
+                            self.functions_only,
+                            cx,
+                        ))
+                    })
                     .when(mode == Search, |r| {
                         r.child(self.search_toggle(CaseSensitive, "Aa".into(), opt.sensitive, cx))
                             .child(self.search_toggle(WholeWord, "‘ab’".into(), opt.whole, cx))
@@ -233,11 +300,7 @@ impl Workspace {
                 } else if matches!(mode, Search | Symbols) && self.query.read(cx).value().is_empty()
                 {
                     SearchHint
-                } else if (matches!(mode, Definition | Symbols)
-                    && self.ready.len() != self.roots.len())
-                    || (matches!(mode, Search | Refs | Files)
-                        && self.snapshots.len() != self.roots.len())
-                {
+                } else if self.demand.as_ref().is_some_and(|d| d.indexing) {
                     Indexing
                 } else {
                     Msg::Empty
@@ -415,7 +478,7 @@ impl Workspace {
                     .pt_1()
                     .overflow_hidden()
                     .child(
-                        Editor::new(&t.editor)
+                        Editor::new(t.editor())
                             .appearance(false)
                             .bordered(false)
                             .readonly(t.large)
@@ -514,7 +577,7 @@ impl Render for Workspace {
         let count: usize = self.snapshots.values().map(|s| s.changes.len()).sum();
         let t = self.current();
         let pos = t
-            .map(|t| t.editor.read(cx).cursor_position())
+            .map(|t| t.editor().read(cx).cursor_position())
             .unwrap_or_default();
         let state = if t.is_some_and(|t| t.conflict) {
             self.t(Conflict)
@@ -528,7 +591,7 @@ impl Render for Workspace {
             .as_ref()
             .and_then(|p| self.tabs.iter().position(|t| &t.path == p));
         let main = if side == self.active && side.is_some() && self.tabs.len() > 1 {
-            (0..self.tabs.len()).find(|i| Some(*i) != side)
+            (0..self.tabs.len()).find(|i| Some(*i) != side && self.tabs[*i].saved.is_none())
         } else {
             self.active
         };
@@ -673,19 +736,21 @@ impl Render for Workspace {
                             row()
                                 .gap_1()
                                 .text_color(dim)
-                                .child(icon(if self.roots.len() == self.ready.len() {
-                                    "check"
-                                } else {
+                                .child(icon(if self.demand.as_ref().is_some_and(|d| d.indexing) {
                                     "loader"
-                                }))
-                                .child(if self.roots.len() == self.ready.len() {
-                                    self.t(Indexed).to_string()
-                                } else if let Some((done, total)) =
-                                    self.snapshots.values().find_map(|s| s.progress)
-                                {
-                                    format!("{} {done}/{total}", self.t(Indexing))
                                 } else {
-                                    self.t(Indexing).to_string()
+                                    "check"
+                                }))
+                                .child(match self.demand.as_ref() {
+                                    Some(d) if d.indexed => self.t(Indexed).to_string(),
+                                    Some(d) if d.indexing => {
+                                        if let Some((done, total)) = d.progress {
+                                            format!("{} {done}/{total}", self.t(Indexing))
+                                        } else {
+                                            self.t(Indexing).into()
+                                        }
+                                    }
+                                    _ => self.t(OnDemand).to_string(),
                                 }),
                         )
                     })

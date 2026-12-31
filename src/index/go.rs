@@ -40,7 +40,9 @@ fn package_dir(
             import = Some(value);
         }
     });
-    let import = import?;
+    local_dir(path, import?)
+}
+fn local_dir(path: &Path, import: &str) -> Option<PathBuf> {
     let root = path
         .ancestors()
         .skip(1)
@@ -76,6 +78,68 @@ fn package_dir(
     Some(dir)
 }
 
+// Limit work at tab-open time independently of the size of a Go package.
+// The selector resolver can read the rest on demand.
+pub(super) fn direct_files(root: &Path, path: &Path) -> Vec<PathBuf> {
+    let mut files = vec![path.to_owned()];
+    if stamp(path).is_none_or(|(_, n)| n > 512 * 1024) {
+        return files;
+    }
+    let Ok(src) = fs::read_to_string(path) else {
+        return files;
+    };
+    let Some(tree) = parse("go", &src) else {
+        return files;
+    };
+    let mut dirs = vec![];
+    walk(tree.root_node(), |n| {
+        if n.kind() != "import_spec" || dirs.len() >= 8 {
+            return;
+        }
+        if let Some(v) = field(n, "path") {
+            let import = text(v, &src).trim_matches(['"', '`']);
+            if let Some(dir) = local_dir(path, import).filter(|p| p.starts_with(root)) {
+                dirs.push(dir)
+            }
+        }
+    });
+    let mut remaining = 1024 * 1024;
+    for dir in dirs {
+        if dir
+            .strip_prefix(root)
+            .is_ok_and(|rel| rel.ancestors().any(skip))
+        {
+            continue;
+        }
+        let entries = walker(&dir, false).max_depth(Some(1)).build();
+        let mut count = 0;
+        for entry in entries.flatten().take(128) {
+            let p = entry.path();
+            if language(p) != "go"
+                || base(p).ends_with("_test.go")
+                || !entry.file_type().is_some_and(|t| t.is_file())
+            {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.len() > remaining || metadata.len() > 256 * 1024 {
+                continue;
+            }
+            remaining -= metadata.len();
+            files.push(p.to_owned());
+            count += 1;
+            if count == 4 {
+                break;
+            }
+        }
+    }
+    files.sort_unstable();
+    files.dedup();
+    files
+}
+
 pub(super) fn resolve(
     path: &Path,
     src: &str,
@@ -90,6 +154,7 @@ pub(super) fn resolve(
         let mut saved = idx.scoped(name, true, Some(&dir)).ok()?;
         saved.retain(|h| {
             h.path.parent() == Some(&dir)
+                && idx.current(&h.path)
                 && !base(&h.path).ends_with("_test.go")
                 && if chain {
                     h.detail.contains(" · func (")
@@ -162,5 +227,6 @@ pub(super) fn resolve(
             }
         }
     }
-    (!hits.is_empty()).then_some(hits)
+    // A resolved import must never fall back to a namesake in a different package.
+    Some(hits)
 }

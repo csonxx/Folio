@@ -22,6 +22,12 @@ macro_rules! messages {
     }
 }
 messages! {
+SearchPanel=>["Search","搜索","搜尋","ค้นหา","Поиск","Buscar","Rechercher","Suche"];
+FileTab=>["Files","文件","檔案","ไฟล์","Файлы","Archivos","Fichiers","Dateien"];
+SymbolTab=>["Symbols","符号","符號","สัญลักษณ์","Символы","Símbolos","Symboles","Symbole"];
+ContentTab=>["Text","内容","內容","ข้อความ","Текст","Texto","Texte","Text"];
+Functions=>["Functions","仅函数","僅函式","ฟังก์ชัน","Функции","Funciones","Fonctions","Funktionen"];
+OnDemand=>["On demand","按需加载","按需載入","ตามต้องการ","По запросу","Bajo demanda","À la demande","Bei Bedarf"];
 AllProjects=>["All projects","全部项目","所有專案","ทุกโปรเจกต์","Все проекты","Todos los proyectos","Tous les projets","Alle Projekte"];
 CaseSensitive=>["Match case","区分大小写","區分大小寫","ตรงตามตัวพิมพ์","Учитывать регистр","Distinguir mayúsculas","Respecter la casse","Groß-/Kleinschreibung"];
 WholeWord=>["Whole word","全词匹配","全字比對","ทั้งคำ","Слово целиком","Palabra completa","Mot entier","Ganzes Wort"];

@@ -19,8 +19,9 @@ impl Render for DragLabel {
 impl Workspace {
     pub(super) fn rail(&self, cx: &Context<Self>) -> impl IntoElement {
         let button = |m: Msg, glyph: &'static str| {
-            let active = self.sidebar && self.mode == m;
-            let name = self.t(m);
+            let active = self.sidebar
+                && (self.mode == m || (m == Search && matches!(self.mode, Files | Symbols)));
+            let name = self.t(if m == Search { SearchPanel } else { m });
             let key = SHORTCUTS
                 .iter()
                 .find(|(cmd, _)| *cmd == m)
@@ -57,7 +58,6 @@ impl Workspace {
             .child(button(Explorer, "files"))
             .child(button(Search, "search"))
             .child(button(Changes, "git-branch"))
-            .child(button(Symbols, "braces"))
             .child(button(Favorites, "star"))
             .child(div().flex_1())
             .child(button(Settings, "settings"))
@@ -318,6 +318,7 @@ impl Workspace {
                         if !s.expanded.remove(&p) {
                             s.expanded.insert(p.clone());
                         }
+                        s.rescan(&p);
                         s.rebuild();
                     } else {
                         s.open(Hit::file(p.clone()), false, w, cx);

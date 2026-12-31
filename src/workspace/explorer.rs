@@ -132,6 +132,9 @@ impl Workspace {
                 break;
             }
         }
+        if changed {
+            self.rescan(dir)
+        }
         self.tree.target = Some(dir.to_owned());
         changed
     }
@@ -155,7 +158,7 @@ impl Workspace {
     pub(super) fn remove_root(&mut self, path: &Path) {
         self.roots.retain(|p| p != path);
         self.snapshots.remove(path);
-        self.ready.remove(path);
+        self.demand = None;
         self.watchers.remove(path);
         self.tree.target = None;
         self.rebuild();
@@ -181,7 +184,7 @@ impl Workspace {
         else {
             return;
         };
-        let text = t.editor.read(cx).text().clone();
+        let text = t.editor().read(cx).text().clone();
         let path = t.path.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -207,7 +210,9 @@ impl Workspace {
         .detach();
     }
     pub(super) fn toggle_panel(&mut self, mode: Msg, w: &mut Window, cx: &mut Context<Self>) {
-        if self.sidebar && self.mode == mode {
+        if self.sidebar
+            && (self.mode == mode || (mode == Search && matches!(self.mode, Files | Symbols)))
+        {
             self.cancel_query();
             self.tree.edit = None;
             self.sidebar = false;
@@ -334,7 +339,7 @@ impl Workspace {
         }
         cx.notify()
     }
-    fn rescan(&self, path: &Path) {
+    pub(super) fn rescan(&self, path: &Path) {
         for r in self.roots.iter().filter(|r| path.starts_with(r)) {
             let _ = self.events.try_send(r.clone());
         }
@@ -406,6 +411,15 @@ impl Workspace {
         }
         let mut active = self.current().and_then(|t| remap(&t.path));
         let secondary = self.secondary.as_ref().and_then(|p| remap(p));
+        for tab in &mut self.tabs {
+            if tab.path.starts_with(from)
+                && let Some(saved) = &mut tab.saved
+                && let Some(path) = remap(&tab.path)
+            {
+                saved.path = path.clone();
+                tab.path = path;
+            }
+        }
         let reopen = self
             .tabs
             .iter()

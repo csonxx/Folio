@@ -6,6 +6,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::UNIX_EPOCH,
 };
 use tree_sitter::{Language, Node, Parser};
@@ -195,8 +196,11 @@ pub fn parse(lang: &str, s: &str) -> Option<tree_sitter::Tree> {
 }
 pub fn symbols(path: &Path, s: &str) -> Vec<Hit> {
     declarations(language(path), path, s)
+        .into_iter()
+        .map(|(h, _)| h)
+        .collect()
 }
-fn declarations(lang: &str, path: &Path, s: &str) -> Vec<Hit> {
+fn declarations(lang: &str, path: &Path, s: &str) -> Vec<(Hit, bool)> {
     let mut out = vec![];
     if let Some(t) = parse(lang, s) {
         walk(t.root_node(), |n| {
@@ -218,17 +222,43 @@ fn declarations(lang: &str, path: &Path, s: &str) -> Vec<Hit> {
                     .chars()
                     .take(180)
                     .collect::<String>();
-                out.push(Hit {
-                    path: path.into(),
-                    line: pos.row,
-                    col: pos.column,
-                    label: name.into(),
-                    detail: if scope.is_empty() {
-                        signature
-                    } else {
-                        format!("{scope} · {signature}")
+                let callable = matches!(
+                    n.kind(),
+                    "function_declaration"
+                        | "function_definition"
+                        | "function_signature"
+                        | "function_item"
+                        | "function_signature_item"
+                        | "method_definition"
+                        | "method_declaration"
+                        | "method_elem"
+                        | "method_signature"
+                ) || field(n, "value").or_else(|| field(n, "right")).is_some_and(
+                    |v| {
+                        matches!(
+                            v.kind(),
+                            "arrow_function"
+                                | "function_expression"
+                                | "lambda"
+                                | "func_literal"
+                                | "closure_expression"
+                        )
                     },
-                })
+                );
+                out.push((
+                    Hit {
+                        path: path.into(),
+                        line: pos.row,
+                        col: pos.column,
+                        label: name.into(),
+                        detail: if scope.is_empty() {
+                            signature
+                        } else {
+                            format!("{scope} · {signature}")
+                        },
+                    },
+                    callable,
+                ))
             }
         })
     }
@@ -287,10 +317,12 @@ pub fn copy_folder(p: &Path) -> bool {
 }
 
 pub fn scan(root: &Path, folders: Option<&mut Vec<PathBuf>>) -> Vec<PathBuf> {
-    let multi = collection(root);
-    let output = std::sync::Mutex::new((Vec::new(), Vec::new()));
-    let dirs = folders.is_some();
-    ignore::WalkBuilder::new(root)
+    scan_until(root, folders, &AtomicBool::new(false))
+}
+
+fn walker(root: &Path, multi: bool) -> ignore::WalkBuilder {
+    let mut walker = ignore::WalkBuilder::new(root);
+    walker
         .hidden(false)
         .require_git(false)
         .add_custom_ignore_filename(".folioignore")
@@ -315,20 +347,52 @@ pub fn scan(root: &Path, folders: Option<&mut Vec<PathBuf>>) -> Vec<PathBuf> {
                 }
             }
             true
-        })
-        .build_parallel()
-        .run(|| {
-            Box::new(|entry| {
-                if let Ok(e) = entry {
-                    if e.file_type().is_some_and(|t| t.is_file()) {
-                        output.lock().unwrap().0.push(e.into_path());
-                    } else if dirs && e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) {
-                        output.lock().unwrap().1.push(e.into_path());
-                    }
-                }
-                ignore::WalkState::Continue
-            })
         });
+    walker
+}
+
+// A tree expansion reads exactly one level, including parent ignore rules.
+pub fn children_at(dir: &Path, multi: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut folders, mut files) = (vec![], vec![]);
+    for e in walker(dir, multi)
+        .max_depth(Some(1))
+        .build()
+        .flatten()
+        .filter(|e| e.depth() == 1)
+    {
+        if let Some(t) = e.file_type() {
+            if t.is_dir() {
+                folders.push(e.into_path())
+            } else if t.is_file() {
+                files.push(e.into_path())
+            }
+        }
+    }
+    (folders, files)
+}
+
+pub fn scan_until(
+    root: &Path,
+    folders: Option<&mut Vec<PathBuf>>,
+    cancel: &AtomicBool,
+) -> Vec<PathBuf> {
+    let output = std::sync::Mutex::new((Vec::new(), Vec::new()));
+    let dirs = folders.is_some();
+    walker(root, collection(root)).build_parallel().run(|| {
+        Box::new(|entry| {
+            if cancel.load(Relaxed) {
+                return ignore::WalkState::Quit;
+            }
+            if let Ok(e) = entry {
+                if e.file_type().is_some_and(|t| t.is_file()) {
+                    output.lock().unwrap().0.push(e.into_path());
+                } else if dirs && e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) {
+                    output.lock().unwrap().1.push(e.into_path());
+                }
+            }
+            ignore::WalkState::Continue
+        })
+    });
     let (mut paths, dirs) = output.into_inner().unwrap();
     if let Some(folders) = folders {
         folders.extend(dirs);
@@ -368,17 +432,40 @@ impl Index {
     pub fn open(root: &Path) -> Result<Self> {
         let dir = home().join("index");
         fs::create_dir_all(&dir)?;
-        let conn = Connection::open(dir.join(format!("{}-v2.db", key(root))))?;
+        let conn = Connection::open(dir.join(format!("{}-v3.db", key(root))))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-4096;
         CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY,path TEXT UNIQUE,mtime INTEGER,size INTEGER);
         CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts5(words, content='',contentless_delete=1,detail=none,tokenize='unicode61 tokenchars ''_''');
-        CREATE TABLE IF NOT EXISTS defs(file INTEGER,name TEXT,line INTEGER,col INTEGER,detail TEXT);
+        CREATE TABLE IF NOT EXISTS defs(file INTEGER,name TEXT,line INTEGER,col INTEGER,detail TEXT,callable INTEGER);
         CREATE INDEX IF NOT EXISTS by_name ON defs(name COLLATE NOCASE);
         CREATE INDEX IF NOT EXISTS by_file ON defs(file);")?;
         Ok(Self {
             conn,
             root: root.into(),
         })
+    }
+    fn current(&self, path: &Path) -> bool {
+        let Some((time, size)) = stamp(path) else {
+            return false;
+        };
+        let Ok(rel) = path.strip_prefix(&self.root) else {
+            return false;
+        };
+        self.conn
+            .query_row(
+                "SELECT 1 FROM files WHERE path=? AND mtime=? AND size=?",
+                params![db_path(&rel.to_string_lossy()), time, size],
+                |_| Ok(()),
+            )
+            .is_ok()
+    }
+    pub fn warm(&mut self, path: &Path) -> Result<usize> {
+        let files = if language(path) == "go" {
+            go::direct_files(&self.root, path)
+        } else {
+            vec![path.to_owned()]
+        };
+        self.update(&files, false, |_, _| {})
     }
     pub fn sync(&mut self, paths: &[PathBuf]) -> Result<usize> {
         self.update(paths, true, |_, _| {})
@@ -389,15 +476,56 @@ impl Index {
         &mut self,
         paths: &[PathBuf],
         prune: bool,
+        progress: impl FnMut(usize, usize),
+    ) -> Result<usize> {
+        let root = self.root.clone();
+        self.reconcile(
+            paths,
+            prune.then_some(root.as_path()),
+            &AtomicBool::new(false),
+            progress,
+        )
+    }
+
+    // None is a bounded warm-up. Only a complete inventory may prune its own subtree.
+    pub fn reconcile(
+        &mut self,
+        paths: &[PathBuf],
+        scope: Option<&Path>,
+        cancel: &AtomicBool,
         mut progress: impl FnMut(usize, usize),
     ) -> Result<usize> {
-        let mut old: HashMap<String, (i64, i64, i64)> = self
+        static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        if cancel.load(Relaxed) {
+            return Ok(0);
+        }
+        let mut old: HashMap<String, (i64, i64, i64)> = HashMap::new();
+        if let Some(dir) = scope {
+            let relative = dir.strip_prefix(&self.root)?.to_string_lossy();
+            let prefix = if relative.is_empty() {
+                String::new()
+            } else {
+                format!("{}{}", db_path(&relative), std::path::MAIN_SEPARATOR)
+            };
+            let upper = format!("{prefix}{}", char::MAX);
+            let mut stmt = self
+                .conn
+                .prepare("SELECT path,id,mtime,size FROM files WHERE path>=?1 AND path<?2")?;
+            old = stmt
+                .query_map([prefix, upper], |r| {
+                    Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+        let mut lookup = self
             .conn
-            .prepare("SELECT path,id,mtime,size FROM files")?
-            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?
-            .collect::<rusqlite::Result<_>>()?;
+            .prepare("SELECT id,mtime,size FROM files WHERE path=?")?;
         let mut jobs = Vec::new();
         for p in paths {
+            if cancel.load(Relaxed) {
+                return Ok(0);
+            }
             if grammar(language(p)).is_none() {
                 continue;
             }
@@ -411,17 +539,21 @@ impl Index {
                 continue;
             }
             let rel = db_path(rel);
-            let prev = old.remove(rel.as_ref());
+            let prev = if scope.is_some() {
+                old.remove(rel.as_ref())
+            } else {
+                use rusqlite::OptionalExtension;
+                lookup
+                    .query_row([rel.as_ref()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .optional()?
+            };
             if prev.is_some_and(|(_, t, l)| (t, l) == (mtime, size)) {
                 continue;
             }
             jobs.push((p, rel, mtime, size, prev.map(|v| v.0)));
         }
-        let mut removed = if prune {
-            old.into_values().map(|r| r.0).collect::<Vec<_>>()
-        } else {
-            vec![]
-        };
+        drop(lookup);
+        let mut removed = old.into_values().map(|r| r.0).collect::<Vec<_>>();
         let total = jobs.len() + removed.len();
         if total == 0 {
             return Ok(0);
@@ -432,7 +564,7 @@ impl Index {
         let jobs = jobs.into_iter();
         let (send, receive) = std::sync::mpsc::sync_channel(8);
         let queue = std::sync::Mutex::new(jobs);
-        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(6));
+        let workers = total.min(std::thread::available_parallelism().map_or(2, |n| n.get().min(6)));
         std::thread::scope(|scope| -> Result<()> {
             for _ in 0..workers {
                 let queue = &queue;
@@ -456,6 +588,7 @@ impl Index {
                 });
             }
             drop(send);
+            // Drop the receiver before joining producers if a transaction is cancelled.
             let receive = receive;
             let mut done = 0;
             while done < total {
@@ -468,7 +601,7 @@ impl Index {
                         tx.prepare_cached("INSERT INTO files(path,mtime,size) VALUES(?,?,?)")?;
                     let mut term =
                         tx.prepare_cached("INSERT INTO terms(rowid,words) VALUES(?,?)")?;
-                    let mut def = tx.prepare_cached("INSERT INTO defs VALUES(?,?,?,?,?)")?;
+                    let mut def = tx.prepare_cached("INSERT INTO defs VALUES(?,?,?,?,?,?)")?;
                     let mut remove = |id: i64| -> Result<()> {
                         del_defs.execute([id])?;
                         del_words.execute([id])?;
@@ -476,6 +609,9 @@ impl Index {
                         Ok(())
                     };
                     for _ in 0..(total - done).min(512) {
+                        if cancel.load(Relaxed) {
+                            return Ok(());
+                        }
                         done += 1;
                         if let Some(id) = removed.pop() {
                             remove(id)?;
@@ -489,8 +625,8 @@ impl Index {
                         add.execute(params![rel, t, size])?;
                         let id = tx.last_insert_rowid();
                         term.execute(params![id, s])?;
-                        for h in hits {
-                            def.execute(params![id, h.label, h.line, h.col, h.detail])?;
+                        for (h, callable) in hits {
+                            def.execute(params![id, h.label, h.line, h.col, h.detail, callable])?;
                         }
                     }
                 }
@@ -514,6 +650,15 @@ impl Index {
         self.scoped(q, exact, None)
     }
     pub fn scoped(&self, q: &str, exact: bool, scope: Option<&Path>) -> Result<Vec<Hit>> {
+        self.lookup(q, exact, scope, false)
+    }
+    pub fn lookup(
+        &self,
+        q: &str,
+        exact: bool,
+        scope: Option<&Path>,
+        functions: bool,
+    ) -> Result<Vec<Hit>> {
         let prefix = match scope {
             Some(p) if p.starts_with(&self.root) && p != self.root => format!(
                 "{}{}",
@@ -534,7 +679,7 @@ impl Index {
             "ORDER BY name COLLATE NOCASE LIMIT 300"
         };
         let sql = format!(
-            "SELECT path,name,line,col,detail FROM defs JOIN files ON files.id=defs.file WHERE {filter} AND (?2='' OR substr(path,1,length(?2))=?2) {limit}"
+            "SELECT path,name,line,col,detail FROM defs JOIN files ON files.id=defs.file WHERE {filter} AND (?3=0 OR callable=1) AND (?2='' OR substr(path,1,length(?2))=?2) {limit}"
         );
         let arg = if exact {
             q.to_string()
@@ -549,7 +694,7 @@ impl Index {
         Ok(self
             .conn
             .prepare_cached(&sql)?
-            .query_map([arg, prefix], |r| {
+            .query_map(params![arg, prefix, functions], |r| {
                 Ok(Hit {
                     path: self.root.join(r.get::<_, String>(0)?),
                     label: r.get(1)?,
@@ -569,6 +714,36 @@ pub fn word(s: &str, at: usize) -> (&str, usize) {
     let b = s.len() - s[at..].trim_start_matches(is_word).len();
     (&s[a..b], a)
 }
+// F12 can resolve a cache miss without building a project index. Parse only files
+// of the requested language containing the identifier.
+fn lookup_on_disk(dir: &Path, source: &Path, name: &str, cancel: &AtomicBool) -> Vec<Hit> {
+    if name.is_empty() || grammar(language(source)).is_none() {
+        return vec![];
+    }
+    let mut hits = vec![];
+    let lang = language(source);
+    for entry in walker(dir, collection(dir)).build().flatten() {
+        if cancel.load(Relaxed) || hits.len() >= 300 {
+            break;
+        }
+        let path = entry.path();
+        if path == source
+            || language(path) != lang
+            || !entry.file_type().is_some_and(|t| t.is_file())
+            || !entry.metadata().is_ok_and(|m| m.len() <= 8 * 1024 * 1024)
+        {
+            continue;
+        }
+        let Ok(s) = fs::read_to_string(path) else {
+            continue;
+        };
+        if s.contains(name) && !bundled(path, &s) {
+            hits.extend(symbols(path, &s).into_iter().filter(|h| h.label == name));
+        }
+    }
+    hits.sort_by_key(|h| h.path.parent() != source.parent());
+    hits
+}
 fn receiver_type(src: &str, recv: &str) -> Option<String> {
     if recv.is_empty() {
         return None;
@@ -581,6 +756,16 @@ fn receiver_type(src: &str, recv: &str) -> Option<String> {
     re.captures_iter(src).last().map(|c| c[1].to_string())
 }
 pub fn definitions(path: &Path, src: &str, at: usize, indices: &[Index]) -> Result<Vec<Hit>> {
+    resolve_definition(path, src, at, indices, None)
+}
+
+pub fn resolve_definition(
+    path: &Path,
+    src: &str,
+    at: usize,
+    indices: &[Index],
+    disk: Option<&AtomicBool>,
+) -> Result<Vec<Hit>> {
     let (name, start) = word(src, at);
     if name.is_empty() {
         return Ok(vec![]);
@@ -590,6 +775,12 @@ pub fn definitions(path: &Path, src: &str, at: usize, indices: &[Index]) -> Resu
             return Ok(found);
         }
     }
+    let scope = indices
+        .iter()
+        .map(|i| &i.root)
+        .filter(|r| path.starts_with(r))
+        .max_by_key(|r| r.components().count())
+        .map(|root| project(path, root));
     let mut hits = symbols(path, src)
         .into_iter()
         .filter(|h| h.label == name)
@@ -597,9 +788,11 @@ pub fn definitions(path: &Path, src: &str, at: usize, indices: &[Index]) -> Resu
     for index in indices {
         hits.extend(
             index
-                .find(name, true)?
+                .scoped(name, true, scope.as_deref())?
                 .into_iter()
-                .filter(|h| h.path != path && language(&h.path) == language(path)),
+                .filter(|h| {
+                    h.path != path && language(&h.path) == language(path) && index.current(&h.path)
+                }),
         );
     }
     let left = src[..start].trim_end();
@@ -616,7 +809,7 @@ pub fn definitions(path: &Path, src: &str, at: usize, indices: &[Index]) -> Resu
         if let Some(c) = assign.captures_iter(left).last() {
             let mut types = vec![];
             for idx in indices {
-                for h in idx.find(&c[2], true)? {
+                for h in idx.scoped(&c[2], true, scope.as_deref())? {
                     if let Some((_, result)) = h.detail.rsplit_once(')') {
                         types.push(result.trim().trim_start_matches('*').to_owned())
                     }
@@ -629,16 +822,10 @@ pub fn definitions(path: &Path, src: &str, at: usize, indices: &[Index]) -> Resu
             }
         }
     }
-    if let Some(root) = indices
-        .iter()
-        .map(|i| &i.root)
-        .filter(|r| path.starts_with(r))
-        .max_by_key(|r| r.components().count())
+    if hits.is_empty()
+        && let (Some(dir), Some(cancel)) = (scope.as_deref(), disk)
     {
-        let dir = project(path, root);
-        if hits.iter().any(|h| h.path.starts_with(&dir)) {
-            hits.retain(|h| h.path.starts_with(&dir));
-        }
+        hits = lookup_on_disk(dir, path, name, cancel);
     }
     hits.sort_unstable_by(|a, b| (&a.path, a.line, a.col).cmp(&(&b.path, b.line, b.col)));
     hits.dedup_by(|a, b| a.path == b.path && a.line == b.line && a.col == b.col);
@@ -1012,6 +1199,110 @@ mod workspace_tests {
             }
             idx.sync(&files(root))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn opening_a_file_only_warms_direct_local_imports() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let main = root.join("main.go");
+        let lib = root.join("lib");
+        fs::create_dir(&lib)?;
+        fs::create_dir(root.join("nested"))?;
+        fs::write(root.join("go.mod"), "module demo\n")?;
+        let src = "package main\nimport \"demo/lib\"\nfunc main() { lib.Run() }\n";
+        fs::write(&main, src)?;
+        fs::write(
+            lib.join("run.go"),
+            "package lib\nimport \"demo/nested\"\nfunc Run() { nested.Help() }",
+        )?;
+        fs::write(lib.join(".folioignore"), "generated.go\n")?;
+        fs::write(lib.join("generated.go"), "package lib\nfunc Generated() {}")?;
+        fs::write(lib.join("run_test.go"), "package lib\nfunc TestRun() {}")?;
+        fs::write(
+            root.join("nested/help.go"),
+            "package nested\nfunc Help() {}",
+        )?;
+        let (dirs, paths) = children_at(root, false);
+        assert!(dirs.contains(&lib) && paths.contains(&main));
+        assert!(!paths.contains(&lib.join("run.go")));
+        let mut idx = Index::open(root)?;
+        assert_eq!(idx.warm(&main)?, 2);
+        assert_eq!(idx.warm(&main)?, 0);
+        assert!(idx.find("TestRun", true)?.is_empty());
+        assert!(idx.find("Help", true)?.is_empty());
+        assert_eq!(idx.find("Run", true)?.len(), 1);
+        fs::write(lib.join("run.go"), "package lib\n\n\nfunc Run() {}")?;
+        fs::write(root.join("other.go"), "package main\nfunc Missing() {}")?;
+        let missing = src.replace("lib.Run", "lib.Missing");
+        assert!(
+            resolve_definition(
+                &main,
+                &missing,
+                missing.find("Missing").unwrap(),
+                std::slice::from_ref(&idx),
+                Some(&AtomicBool::new(false))
+            )?
+            .is_empty()
+        );
+        let found = definitions(&main, src, src.find("Run").unwrap(), &[idx])?;
+        assert_eq!(found[0].line, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn functions_filter_includes_methods_but_excludes_types_and_values() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let mut idx = Index::open(root)?;
+        fs::write(
+            root.join("a.go"),
+            "package a\ntype RunType struct{}\nfunc (r RunType) RunGo() {}\n",
+        )?;
+        fs::write(
+            root.join("b.py"),
+            "class RunClass:\n    def RunPy(self): pass\nRunValue = 42\n",
+        )?;
+        fs::write(root.join("c.dart"), "void RunDart() {}\n")?;
+        fs::write(
+            root.join("d.ts"),
+            "const RunTS = () => 42;\nconst RunConstant = 1;",
+        )?;
+        idx.sync(&files(root))?;
+        let funcs = idx.lookup("Run", false, None, true)?;
+        assert_eq!(
+            funcs.iter().map(|h| h.label.as_str()).collect::<Vec<_>>(),
+            ["RunDart", "RunGo", "RunPy", "RunTS"]
+        );
+        assert!(idx.find("Run", false)?.len() > funcs.len());
+        Ok(())
+    }
+
+    #[test]
+    fn partial_inventory_never_prunes_sibling_projects() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let dir = root.join("a");
+        let main = dir.join("main.py");
+        fs::create_dir_all(dir.join(".git"))?;
+        fs::create_dir_all(root.join("ab/.git"))?;
+        fs::write(&main, "def Local(): pass\n")?;
+        fs::write(root.join("ab/b.py"), "def Other(): pass\n")?;
+        let mut idx = Index::open(root)?;
+        idx.sync(&files(root))?;
+        assert!(definitions(&main, "Other()", 1, std::slice::from_ref(&idx))?.is_empty());
+        fs::remove_file(main)?;
+        idx.reconcile(
+            &[],
+            Some(&dir),
+            &AtomicBool::new(true),
+            |_, _| unreachable!(),
+        )?;
+        assert_eq!(idx.find("Local", true)?.len(), 1);
+        idx.reconcile(&[], Some(&dir), &AtomicBool::new(false), |_, _| {})?;
+        assert!(idx.find("Local", true)?.is_empty());
+        assert_eq!(idx.find("Other", true)?.len(), 1);
         Ok(())
     }
 

@@ -66,6 +66,10 @@ impl Workspace {
     }
 
     pub(super) fn cancel_query(&mut self) {
+        self.demand = None;
+        self.cancel_results();
+    }
+    fn cancel_results(&mut self) {
         self.seq += 1;
         self.cancelled
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -74,7 +78,7 @@ impl Workspace {
     }
 
     pub(super) fn filter(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.cancel_query();
+        self.cancel_results();
         let seq = self.seq;
         self.selected = 0;
         self.scroll = UniformListScrollHandle::new();
@@ -85,9 +89,9 @@ impl Workspace {
         self.hits.clear();
         self.busy = false;
         let roots = self.roots.clone();
-        let paths: Vec<_> = self.snapshots.values().map(|s| s.paths.clone()).collect();
+
         let arg = self.current().map(|t| {
-            let e = t.editor.read(cx);
+            let e = t.editor().read(cx);
             (t.path.clone(), e.text().clone(), e.cursor())
         });
         let active = self.current_project();
@@ -98,10 +102,29 @@ impl Workspace {
         };
         let metrics = std::env::var_os("FOLIO_METRICS").is_some();
         let start = std::time::Instant::now();
-        if mode == Definition {
-            self.retry_at = arg.as_ref().map(|(p, _, pos)| (p.clone(), *pos));
+        let need = match mode {
+            Files => true,
+            Search | Symbols => !query.is_empty(),
+            Refs => self
+                .ref_target
+                .as_ref()
+                .is_some_and(|(name, _)| !name.is_empty()),
+            _ => false,
+        };
+        if need && !self.prepare_search(scope.clone(), w, cx) {
+            self.busy = true;
+            cx.notify();
+            return;
         }
-
+        if !need {
+            self.demand = None
+        }
+        let paths = self
+            .demand
+            .as_ref()
+            .map(|d| d.paths.clone())
+            .unwrap_or_default();
+        let functions = self.functions_only;
         match mode {
             Favorites => {
                 self.hits = self
@@ -196,17 +219,7 @@ impl Workspace {
                 let glob = self.pattern.read(cx).value().to_string();
                 let indexed = refs
                     && term.chars().all(|c| c.is_alphanumeric() || c == '_')
-                    && roots.iter().all(|r| {
-                        self.ready.contains(r)
-                            || scope.as_ref().is_some_and(|p| {
-                                !p.starts_with(r)
-                                    || self
-                                        .snapshots
-                                        .get(r)
-                                        .and_then(|s| s.indexed_project.as_ref())
-                                        == Some(p)
-                            })
-                    });
+                    && self.demand.as_ref().is_some_and(|d| d.indexed);
                 self.busy = true;
                 self.info.clear();
                 cx.spawn_in(w, async move |this, cx| {
@@ -222,7 +235,10 @@ impl Workspace {
                     let task = cx.background_executor().spawn(async move {
                         let mut list = vec![];
                         if indexed {
-                            for root in &roots {
+                            for root in roots
+                                .iter()
+                                .filter(|r| scope.as_ref().is_none_or(|p| p.starts_with(r)))
+                            {
                                 list.extend(Index::open(root)?.candidates(&term)?);
                             }
                         }
@@ -332,6 +348,13 @@ impl Workspace {
                             let indices = || {
                                 roots
                                     .iter()
+                                    .filter(|r| {
+                                        if mode == Definition {
+                                            active.as_ref().is_some_and(|p| p.starts_with(r))
+                                        } else {
+                                            scope.as_ref().is_none_or(|p| p.starts_with(r))
+                                        }
+                                    })
                                     .map(|r| Index::open(r))
                                     .collect::<anyhow::Result<Vec<_>>>()
                             };
@@ -351,8 +374,9 @@ impl Workspace {
                                         1
                                     } else if let Some(cost) = fuzzy(q, &name) {
                                         2 + cost
-                                    } else if let Some(cost) =
-                                        fuzzy(q, &relative_path(p, &roots).to_lowercase())
+                                    } else if q.contains(std::path::MAIN_SEPARATOR)
+                                        && let Some(cost) =
+                                            fuzzy(q, &relative_path(p, &roots).to_lowercase())
                                     {
                                         100 + cost
                                     } else {
@@ -387,7 +411,12 @@ impl Workspace {
                                     .collect();
                             } else if mode == Symbols {
                                 for idx in indices()? {
-                                    hits.extend(idx.scoped(&query, false, scope.as_deref())?);
+                                    hits.extend(idx.lookup(
+                                        &query,
+                                        false,
+                                        scope.as_deref(),
+                                        functions,
+                                    )?);
                                 }
                                 hits.sort_by_cached_key(|h| {
                                     (
@@ -413,7 +442,16 @@ impl Workspace {
                                             .filter(|h| h.label.to_lowercase().contains(&q))
                                             .collect()
                                     }
-                                    Definition => hits = definitions(&p, &s, at, &indices()?)?,
+                                    Definition => {
+                                        let indexes = indices()?;
+                                        hits = resolve_definition(
+                                            &p,
+                                            &s,
+                                            at,
+                                            &indexes,
+                                            Some(&cancelled),
+                                        )?;
+                                    }
                                     Imports | Calls => hits = related(&p, &s, at, mode == Imports),
                                     Precise | Impl | FindRefs => {
                                         hits = crate::lsp::lookup(
@@ -538,6 +576,7 @@ impl Workspace {
                 return;
             }
         }
+        self.cancel_query();
         self.mode = Explorer;
         self.persist(cx);
         self.refocus(w, cx);
@@ -545,7 +584,7 @@ impl Workspace {
     }
     pub(super) fn refocus(&self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = self.current() {
-            t.editor.update(cx, |e, cx| e.focus(w, cx))
+            t.editor().update(cx, |e, cx| e.focus(w, cx))
         } else {
             self.focus.focus(w, cx)
         }
@@ -566,7 +605,7 @@ impl Workspace {
             self.preview = None;
             self.focus.focus(w, cx)
         } else {
-            let a = self.active.unwrap_or(0);
+            let a = self.active.take().unwrap_or(0);
             self.select(
                 if a > i {
                     a - 1
@@ -580,6 +619,12 @@ impl Workspace {
         self.persist(cx);
         cx.notify()
     }
+    pub(super) fn switch_search(&mut self, m: Msg, w: &mut Window, cx: &mut Context<Self>) {
+        self.mode = m;
+        self.info.clear();
+        self.query.update(cx, |e, cx| e.focus(w, cx));
+        self.filter(w, cx)
+    }
     pub(super) fn action(&mut self, m: Msg, w: &mut Window, cx: &mut Context<Self>) {
         self.cancel_query();
         self.busy = false;
@@ -592,6 +637,9 @@ impl Workspace {
             }
             Collapse => {
                 self.expanded.clear();
+                for r in &self.roots {
+                    let _ = self.events.try_send(r.clone());
+                }
                 self.rebuild();
             }
             Open | File => {
@@ -739,7 +787,7 @@ impl Workspace {
             Restore => {
                 if let Some(tab) = self.current().filter(|t| !t.large && !t.conflict) {
                     let path = tab.path.clone();
-                    let editor = tab.editor.clone();
+                    let editor = tab.editor().clone();
                     let loc = tab.location(cx);
                     let text = editor.read(cx).text().clone();
                     cx.spawn_in(w, async move |this, cx| {
@@ -755,7 +803,9 @@ impl Workspace {
                             })
                             .await;
                         let _ = this.update_in(cx, |s, w, cx| {
-                            if s.current().is_none_or(|t| t.editor != editor || t.conflict) {
+                            if s.current()
+                                .is_none_or(|t| t.editor() != &editor || t.conflict)
+                            {
                                 return;
                             }
                             match result {
@@ -848,13 +898,19 @@ impl Workspace {
             _ => {
                 self.sidebar = true;
                 if matches!(m, Search | Files | Symbols | Refs) {
+                    self.search_options.all = false;
                     self.scope = self
                         .current_project()
                         .filter(|p| self.current().is_some_and(|t| t.path.starts_with(p)));
                 }
+                if m == Changes {
+                    for r in self.roots.clone() {
+                        self.refresh_git(r, w, cx)
+                    }
+                }
                 if m == Refs {
                     self.ref_target = self.current().map(|t| {
-                        let e = t.editor.read(cx);
+                        let e = t.editor().read(cx);
                         (
                             word(&e.text().to_string(), e.cursor()).0.to_owned(),
                             t.path.clone(),

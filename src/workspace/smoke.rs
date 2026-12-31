@@ -8,7 +8,7 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
                 .timer(Duration::from_millis(100))
                 .await;
             if this
-                .update(cx, |s, _| !s.ready.is_empty() && !s.busy)
+                .update(cx, |s, _| !s.watchers.is_empty() && !s.busy)
                 .unwrap_or(false)
             {
                 break;
@@ -18,6 +18,21 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
             assert_eq!(s.lang, 0);
             assert_eq!(s.snapshots.len(), 1, "{}", s.info);
             assert!(!s.rows.is_empty());
+            assert_eq!(s.tabs.len(), 2);
+            assert!(s.tabs[0].editor.is_none() && s.tabs[1].editor.is_some());
+            assert_eq!(s.snapshots[&s.roots[0]].visible.len(), 1);
+            assert!(s.demand.is_none());
+            assert!(
+                Index::open(&s.roots[0])
+                    .unwrap()
+                    .find("Later", true)
+                    .unwrap()
+                    .is_empty()
+            );
+            s.select(0, w, cx);
+            assert!(s.tabs[0].editor.is_some());
+            s.close(0, w, cx);
+            assert_eq!(base(&s.current().unwrap().path), "main.go");
             for i in 0..8 {
                 s.action(Language, w, cx);
                 s.choose(i, w, cx);
@@ -63,7 +78,12 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
             cx.background_executor()
                 .timer(Duration::from_millis(100))
                 .await;
-            if this.update(cx, |s, _| !s.busy).unwrap_or(false) {
+            if this
+                .update(cx, |s, _| {
+                    !s.busy && !s.demand.as_ref().is_some_and(|d| d.indexing)
+                })
+                .unwrap_or(false)
+            {
                 break;
             }
         }
@@ -76,7 +96,7 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
             s.action(Split, w, cx);
             s.action(Split, w, cx);
             let t = s.current().unwrap();
-            t.editor
+            t.editor()
                 .update(cx, |e, cx| e.insert("测试 • ไทย • Привет ", w, cx));
         })
         .unwrap();
@@ -112,7 +132,7 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
             assert!(!disk::draft(&path).exists());
             s.current()
                 .unwrap()
-                .editor
+                .editor()
                 .update(cx, |e, cx| e.insert("dirty", w, cx));
         })
         .unwrap();
@@ -127,10 +147,10 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
             assert!(s.current().unwrap().conflict);
             assert_eq!(fs::read_to_string(&path).unwrap(), "external");
             s.action(Discard, w, cx);
-            assert_eq!(&*s.current().unwrap().editor.read(cx).value(), "external");
+            assert_eq!(&*s.current().unwrap().editor().read(cx).value(), "external");
             fs::write(
                 s.roots[0].join("added.go"),
-                "package sample\nfunc Added() {}\n",
+                "package sample\nfunc Added() {}\ntype AddType struct{}\n",
             )
             .unwrap();
         })
@@ -141,7 +161,7 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
                 .await;
             if this
                 .update(cx, |s, _| {
-                    s.ready.contains(&s.roots[0])
+                    s.watchers.contains_key(&s.roots[0])
                         && s.rows.iter().any(|r| base(&r.path) == "added.go")
                 })
                 .unwrap_or(false)
@@ -155,7 +175,21 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
             (Symbols, "Add", 1),
         ] {
             this.update_in(cx, |s, w, cx| {
-                s.action(mode, w, cx);
+                assert!(
+                    Index::open(&s.roots[0])
+                        .unwrap()
+                        .find("Added", true)
+                        .unwrap()
+                        .is_empty()
+                );
+                if mode == Files {
+                    s.action(mode, w, cx);
+                } else {
+                    let before = s.query.read(cx).value().to_string();
+                    s.switch_search(mode, w, cx);
+                    assert_eq!(s.query.read(cx).value().as_ref(), before.as_str());
+                }
+                s.functions_only = mode == Symbols;
                 s.query
                     .update(cx, |e, cx| e.set_value("not-the-latest-query", w, cx));
                 s.query.update(cx, |e, cx| e.set_value(query, w, cx));
@@ -166,7 +200,12 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
                 cx.background_executor()
                     .timer(Duration::from_millis(30))
                     .await;
-                if this.update(cx, |s, _| !s.busy).unwrap_or(false) {
+                if this
+                    .update(cx, |s, _| {
+                        !s.busy && !s.demand.as_ref().is_some_and(|d| d.indexing)
+                    })
+                    .unwrap_or(false)
+                {
                     break;
                 }
             }

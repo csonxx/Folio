@@ -36,7 +36,9 @@ def measure(binary, paths, profile, idle):
                     ready = time.monotonic() - start
                 rss = int(subprocess.check_output(["ps", "-p", str(proc.pid), "-o", "rss="]))
                 peak = max(peak, rss)
-                if ready is not None and report.count("folio.index") >= sum(p.is_dir() for p in paths):
+                if "folio.index\n" in report:
+                    raise RuntimeError("unexpected project indexing at startup")
+                if ready is not None and report.count("folio.tree ") >= sum(p.is_dir() for p in paths):
                     time.sleep(2)
                     rss = int(subprocess.check_output(["ps", "-p", str(proc.pid), "-o", "rss="]))
                     result = dict(frame_ms=round(1000 * ready),
@@ -51,7 +53,7 @@ def measure(binary, paths, profile, idle):
                     print(json.dumps(result), flush=True)
                     return
                 time.sleep(.015 if ready is None else .2)
-            raise TimeoutError("window or index not ready")
+            raise TimeoutError("window or explorer not ready")
         finally:
             if proc.poll() is None:
                 proc.terminate()

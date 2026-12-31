@@ -20,6 +20,9 @@ fn main() -> anyhow::Result<()> {
         index::DATA_OVERRIDE.set(root.join("data")).unwrap();
         let project = root.join("sample");
         std::fs::create_dir(&project)?;
+        std::fs::create_dir(project.join("nested"))?;
+        let deferred = project.join("nested/other.go");
+        std::fs::write(&deferred, "package nested\nfunc Later() {}\n")?;
         let caller = project.join("main.go");
         std::fs::write(&caller, "Hello()\n")?;
         std::fs::write(
@@ -27,7 +30,11 @@ fn main() -> anyhow::Result<()> {
             "package sample\n\nfunc Hello() {}\n",
         )?;
         return desktop(
-            vec![project.into_os_string(), caller.into_os_string()],
+            vec![
+                project.into_os_string(),
+                deferred.into_os_string(),
+                caller.into_os_string(),
+            ],
             true,
         );
     }

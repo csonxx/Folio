@@ -19,6 +19,7 @@ use std::{
 };
 
 mod commands;
+mod demand;
 mod explorer;
 mod navigation;
 mod smoke;
@@ -63,20 +64,35 @@ const SHORTCUTS: &[(Msg, &str)] = &[
     (Discard, ""),
 ];
 
+#[derive(Default)]
 struct Tab {
     path: PathBuf,
-    editor: Entity<EditorState>,
+    editor: Option<Entity<EditorState>>,
+    saved: Option<Hit>,
     original: String,
     stamp: Option<(i64, i64)>,
     dirty: bool,
     conflict: bool,
     large: bool,
     crlf: bool,
-    _events: Subscription,
+    _events: Option<Subscription>,
 }
 impl Tab {
+    fn editor(&self) -> &Entity<EditorState> {
+        self.editor
+            .as_ref()
+            .expect("only loaded tabs can be focused or edited")
+    }
+    fn deferred(h: Hit) -> Self {
+        Self {
+            path: h.path.clone(),
+            dirty: disk::draft(&h.path).is_file(),
+            saved: Some(h),
+            ..Default::default()
+        }
+    }
     fn body(&self, cx: &App) -> String {
-        let text = self.editor.read(cx).value().to_string();
+        let text = self.editor().read(cx).value().to_string();
         if self.crlf {
             text.replace("\r\n", "\n").replace('\n', "\r\n")
         } else {
@@ -84,7 +100,10 @@ impl Tab {
         }
     }
     fn location(&self, cx: &App) -> Hit {
-        let e = self.editor.read(cx);
+        if let Some(saved) = &self.saved {
+            return saved.clone();
+        }
+        let e = self.editor().read(cx);
         let line = e.cursor_position().line as usize;
         Hit {
             path: self.path.clone(),
@@ -94,7 +113,7 @@ impl Tab {
         }
     }
     fn backup(&self, cx: &App) -> anyhow::Result<()> {
-        if self.dirty {
+        if self.dirty && self.saved.is_none() {
             disk::persist(
                 &disk::draft(&self.path),
                 &serde_json::to_vec(&Draft {
@@ -119,8 +138,7 @@ struct Snapshot {
     marks: HashMap<PathBuf, char>,
     paths: Arc<Vec<PathBuf>>,
     branches: HashMap<PathBuf, String>,
-    progress: Option<(usize, usize)>,
-    indexed_project: Option<PathBuf>,
+    visible: HashSet<PathBuf>,
     changes: Vec<Hit>,
 }
 pub struct Workspace {
@@ -146,13 +164,13 @@ pub struct Workspace {
     pattern: Entity<InputState>,
     ref_target: Option<(String, PathBuf)>,
     scope: Option<PathBuf>,
-    retry_at: Option<(PathBuf, usize)>,
+    demand: Option<demand::Demand>,
+    functions_only: bool,
     hits: Vec<Hit>,
     selected: usize,
     scroll: UniformListScrollHandle,
     seq: u64,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
-    ready: HashSet<PathBuf>,
     info: String,
     busy: bool,
     focus: FocusHandle,
@@ -197,7 +215,9 @@ impl Workspace {
         m.get(self.lang)
     }
     fn current(&self) -> Option<&Tab> {
-        self.active.and_then(|i| self.tabs.get(i))
+        self.active
+            .and_then(|i| self.tabs.get(i))
+            .filter(|t| t.saved.is_none())
     }
     fn root(&self) -> Option<PathBuf> {
         self.current()
@@ -274,12 +294,12 @@ impl Workspace {
             pattern: cx.new(|cx| InputState::new(w, cx).placeholder("*.go, *.py, !**/test/**")),
             ref_target: None,
             scope: None,
-            retry_at: None,
+            demand: None,
+            functions_only: false,
             hits: vec![],
             selected: 0,
             seq: 0,
             cancelled: Default::default(),
-            ready: HashSet::new(),
             scroll: UniformListScrollHandle::new(),
             info: String::new(),
             busy: false,
@@ -301,7 +321,7 @@ impl Workspace {
         })
         .detach();
         cx.subscribe_in(&query, w, |this, _, ev: &InputEvent, w, cx| match ev {
-            InputEvent::Change => this.filter(w, cx),
+            InputEvent::Change if commands::filterable(this.mode) => this.filter(w, cx),
             InputEvent::PressEnter { .. } => this.choose(this.selected, w, cx),
             _ => {}
         })
@@ -311,7 +331,7 @@ impl Workspace {
             while let Ok(path) = rx.recv().await {
                 if !first {
                     cx.background_executor()
-                        .timer(Duration::from_millis(260))
+                        .timer(Duration::from_millis(70))
                         .await;
                 }
                 first = false;
@@ -319,33 +339,52 @@ impl Workspace {
                 while let Ok(p) = rx.try_recv() {
                     paths.insert(p);
                 }
-                let active = this.update(cx, |s, _| s.root()).ok().flatten();
-                let mut paths = paths.into_iter().collect::<Vec<_>>();
-                paths.sort_by_key(|r| Some(r) != active.as_ref());
                 for root in paths {
-                    let Ok(Some(start_watch)) = this.update_in(cx, |s, w, cx| {
+                    let Ok(Some((visible, watch))) = this.update_in(cx, |s, w, cx| {
+                        if !s.roots.contains(&root) {
+                            return None;
+                        }
                         s.check_disk(w, cx);
-                        s.roots
-                            .contains(&root)
-                            .then(|| (!s.watchers.contains_key(&root)).then(|| s.events.clone()))
+                        let visible = s
+                            .expanded
+                            .iter()
+                            .filter(|p| {
+                                p.starts_with(&root)
+                                    && p.ancestors()
+                                        .take_while(|parent| *parent != root)
+                                        .all(|parent| s.expanded.contains(parent))
+                                    && s.expanded.contains(&root)
+                            })
+                            .cloned()
+                            .collect::<HashSet<_>>();
+                        let watch = (!s.watchers.contains_key(&root)
+                            || s.snapshots.get(&root).is_none_or(|v| v.visible != visible))
+                        .then(|| s.events.clone());
+                        Some((visible, watch))
                     }) else {
                         continue;
                     };
                     let dir = root.clone();
-                    let (watcher, paths, folders) = cx
+                    let (watcher, files, folders, visible) = cx
                         .background_executor()
                         .spawn(async move {
-                            // Subscribe before scanning so changes during the scan queue a refresh.
-                            let watcher = start_watch.map(|tx| Self::watch(&dir, tx));
+                            let watcher = watch.map(|tx| Self::watch(&dir, &visible, tx));
+                            let mut files = vec![];
                             let mut folders = vec![];
-                            let paths = scan(&dir, Some(&mut folders));
+                            let multi = collection(&dir);
+                            for path in &visible {
+                                let (dirs, items) = children_at(path, path == &dir && multi);
+                                folders.extend(dirs);
+                                files.extend(items);
+                            }
+                            files.sort_unstable();
                             folders.sort_unstable();
-                            (watcher, Arc::new(paths), folders)
+                            (watcher, files, folders, visible)
                         })
                         .await;
-                    let Ok(Some(priority)) = this.update_in(cx, |s, w, cx| {
+                    let _ = this.update_in(cx, |s, w, cx| {
                         if !s.roots.contains(&root) {
-                            return None;
+                            return;
                         }
                         match watcher {
                             Some(Ok(watcher)) => {
@@ -354,103 +393,38 @@ impl Workspace {
                             Some(Err(e)) => s.error(e),
                             None => {}
                         }
-                        if std::env::var_os("FOLIO_METRICS").is_some() {
-                            eprintln!("folio.scan files={} dirs={}", paths.len(), folders.len())
-                        }
-                        let priority = s
-                            .current_project()
-                            .filter(|p| p != &root && p.starts_with(&root));
                         let snapshot = s.snapshots.entry(root.clone()).or_default();
-                        let changed = paths != snapshot.paths || folders != snapshot.folders;
-                        snapshot.folders = folders;
-                        snapshot.paths = paths.clone();
-                        snapshot.indexed_project = None;
-                        s.ready.remove(&root);
+                        if std::env::var_os("FOLIO_METRICS").is_some() {
+                            eprintln!(
+                                "folio.tree expanded={} files={} folders={}",
+                                visible.len(),
+                                files.len(),
+                                folders.len()
+                            );
+                        }
+                        let expansion = snapshot.visible != visible;
+                        snapshot.visible = visible;
+                        let changed = *snapshot.paths != files || snapshot.folders != folders;
                         if changed {
+                            snapshot.folders = folders;
+                            snapshot.paths = Arc::new(files);
                             s.rebuild();
                             s.scroll_active();
-                            if matches!(s.mode, Files | Search | Refs) {
+                        }
+                        if !expansion
+                            && s.demand.as_ref().is_some_and(|d| {
+                                d.scope.as_ref().is_none_or(|dir| dir.starts_with(&root))
+                            })
+                        {
+                            s.demand = None;
+                            if matches!(s.mode, Files | Search | Symbols | Refs) {
                                 s.filter(w, cx)
                             }
                         }
-                        s.refresh_git(root.clone(), w, cx);
-                        cx.notify();
-                        Some(priority)
-                    }) else {
-                        continue;
-                    };
-                    let dir = root.clone();
-                    let (progress, updates) = async_channel::unbounded();
-                    let (result, finished) = async_channel::bounded(1);
-                    std::thread::spawn(move || {
-                        let update = || -> anyhow::Result<usize> {
-                            let mut idx = Index::open(&dir)?;
-                            if let Some(p) = priority {
-                                let subset = subtree(&paths, Some(&p));
-                                if !subset.is_empty() {
-                                    idx.update(subset, false, |a, b| {
-                                        let _ = progress.try_send((Some(p.clone()), a, b));
-                                    })?;
-                                    let _ = progress.try_send((Some(p), 0, 0));
-                                }
-                            }
-                            idx.update(&paths, true, |a, b| {
-                                let _ = progress.try_send((None, a, b));
-                            })
-                        };
-                        let outcome = update();
-                        #[cfg(target_os = "macos")]
-                        if matches!(outcome,Ok(n) if n>4096) {
-                            // After a large parse pass, return idle parser pages to macOS.
-                            unsafe extern "C" {
-                                fn malloc_zone_pressure_relief(
-                                    zone: *mut std::ffi::c_void,
-                                    goal: usize,
-                                ) -> usize;
-                            }
-                            // SAFETY: null and zero request reclamation of free pages in all zones.
-                            unsafe {
-                                malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
-                            }
+                        if s.mode == Changes {
+                            s.refresh_git(root, w, cx)
                         }
-                        let _ = result.try_send(outcome);
-                    });
-                    while let Ok((project, done, total)) = updates.recv().await {
-                        let _ = this.update_in(cx, |s, w, cx| {
-                            let Some(snapshot) = s.snapshots.get_mut(&root) else {
-                                return;
-                            };
-                            if total == 0 {
-                                snapshot.indexed_project = project;
-                                snapshot.progress = None;
-                                if std::env::var_os("FOLIO_METRICS").is_some() {
-                                    eprintln!("folio.priority")
-                                }
-                            } else {
-                                snapshot.progress = Some((done, total));
-                            }
-                            if done == total || (done > 0 && s.hits.is_empty() && !s.busy) {
-                                s.refresh_lookup(w, cx)
-                            }
-                            cx.notify();
-                        });
-                    }
-                    let res = finished.recv().await.unwrap_or_else(|e| Err(e.into()));
-                    let _ = this.update_in(cx, |s, w, cx| {
-                        let Some(snapshot) = s.snapshots.get_mut(&root) else {
-                            return;
-                        };
-                        snapshot.progress = None;
-                        if let Err(e) = res {
-                            s.error(e)
-                        } else {
-                            s.ready.insert(root);
-                            if std::env::var_os("FOLIO_METRICS").is_some() {
-                                eprintln!("folio.index")
-                            }
-                            s.refresh_lookup(w, cx);
-                        }
-                        cx.notify();
+                        cx.notify()
                     });
                 }
             }
@@ -491,18 +465,25 @@ impl Workspace {
         {
             s.add(p)
         }
+        let mut target = session.current;
         for h in session.tabs {
             if h.path.exists() || disk::draft(&h.path).exists() {
-                s.open(h, true, w, cx)
-            }
-        }
-        if let Some(p) = session.current {
-            if let Some(i) = s.tabs.iter().position(|t| t.path == p) {
-                s.select(i, w, cx)
+                s.tabs.push(Tab::deferred(h));
             }
         }
         for p in args.into_iter().filter(|p| p.is_file()) {
-            s.open(Hit::file(p), false, w, cx)
+            if !s.tabs.iter().any(|t| t.path == p) {
+                s.tabs.push(Tab::deferred(Hit::file(p.clone())));
+            }
+            target = Some(p);
+        }
+        if !s.tabs.is_empty() {
+            let i = s
+                .tabs
+                .iter()
+                .position(|t| Some(&t.path) == target.as_ref())
+                .unwrap_or(0);
+            s.select(i, w, cx);
         }
         cx.observe_window_activation(w, |s, w, cx| {
             if w.is_window_active() {
@@ -524,34 +505,16 @@ impl Workspace {
                 .unwrap_or(root),
         )
     }
-    fn refresh_lookup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.mode == Symbols
-            || (self.mode == Definition
-                && self.hits.is_empty()
-                && self.retry_at.as_ref().is_some_and(|(path, pos)| {
-                    self.current()
-                        .is_some_and(|t| &t.path == path && t.editor.read(cx).cursor() == *pos)
-                }))
-        {
-            self.filter(w, cx);
-        }
-    }
     fn refresh_git(&mut self, root: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
-        let mut repos = vec![root.clone()];
-        if !root.join(".git").exists() {
-            repos.extend(
-                self.snapshots[&root]
-                    .folders
-                    .iter()
-                    .filter(|p| p.parent() == Some(&root))
-                    .cloned(),
-            );
-        }
         cx.spawn_in(w, async move |this, cx| {
             let dir = root.clone();
             let (branches, changes) = cx
                 .background_executor()
                 .spawn(async move {
+                    let mut repos = vec![dir.clone()];
+                    if !dir.join(".git").exists() {
+                        repos.extend(children_at(&dir, collection(&dir)).0);
+                    }
                     let mut branches = HashMap::new();
                     let mut changes = vec![];
                     for repo in repos {
@@ -615,6 +578,7 @@ impl Workspace {
     }
     fn watch(
         root: &Path,
+        visible: &HashSet<PathBuf>,
         tx: async_channel::Sender<PathBuf>,
     ) -> notify::Result<notify::RecommendedWatcher> {
         let dir = root.to_owned();
@@ -637,7 +601,11 @@ impl Workspace {
             }
         });
         let mut watcher = watcher?;
-        watcher.watch(root, notify::RecursiveMode::Recursive)?;
+        for dir in visible {
+            if dir.is_dir() {
+                watcher.watch(dir, notify::RecursiveMode::NonRecursive)?
+            }
+        }
         Ok(watcher)
     }
     fn add(&mut self, root: PathBuf) {
@@ -649,23 +617,49 @@ impl Workspace {
         let _ = self.events.try_send(root);
         self.rebuild();
     }
+    fn follow_search_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // Reference results stay bound to the symbol that was requested.
+        if self.sidebar && matches!(self.mode, Search | Files | Symbols) {
+            let scope = self
+                .current_project()
+                .filter(|p| self.current().is_some_and(|t| t.path.starts_with(p)));
+            if self.scope != scope {
+                self.scope = scope;
+                if !self.search_options.all {
+                    self.filter(w, cx);
+                }
+            }
+        }
+    }
     fn select(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
-        if self.active != Some(i) && !matches!(self.mode, Search | Refs) {
+        if let Some(h) = self.tabs[i].saved.clone() {
+            self.open(h, true, w, cx);
+            return;
+        }
+        if self.active != Some(i) && !matches!(self.mode, Search | Files | Symbols | Refs) {
             self.cancel_query();
         }
         self.active = Some(i);
+        self.follow_search_scope(w, cx);
         self.info.clear();
         self.preview = None;
         self.follow_file();
         self.refresh_outline(cx);
         let t = &self.tabs[i];
-        t.editor.update(cx, |e, cx| e.focus(w, cx));
+        t.editor().update(cx, |e, cx| e.focus(w, cx));
         w.set_window_title(&format!("{} — Folio", base(&t.path)));
         cx.notify()
     }
     fn open(&mut self, h: Hit, jump: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let mut h = h;
+        let mut jump = jump;
+        let existing = self.tabs.iter().position(|t| t.path == h.path);
+        if !jump && let Some(saved) = existing.and_then(|i| self.tabs[i].saved.as_ref()) {
+            h = saved.clone();
+            jump = true;
+        }
         let p = h.path;
-        let i = if let Some(i) = self.tabs.iter().position(|t| t.path == p) {
+        let i = if let Some(i) = existing.filter(|i| self.tabs[*i].saved.is_none()) {
             i
         } else {
             let draft = fs::read(disk::draft(&p))
@@ -704,13 +698,18 @@ impl Workspace {
                 }
                 editor
             });
-            let events = cx.subscribe_in(&editor, w, |s, editor, event: &InputEvent, _, cx| {
-                let Some(i) = s.tabs.iter().position(|t| &t.editor == editor) else {
+            let events = cx.subscribe_in(&editor, w, |s, editor, event: &InputEvent, w, cx| {
+                let Some(i) = s
+                    .tabs
+                    .iter()
+                    .position(|t| t.editor.as_ref() == Some(editor))
+                else {
                     return;
                 };
                 if matches!(event, InputEvent::Focus) {
                     if s.active != Some(i) {
                         s.active = Some(i);
+                        s.follow_search_scope(w, cx);
                         s.follow_file();
                         s.refresh_outline(cx);
                     }
@@ -741,8 +740,9 @@ impl Workspace {
                 }
                 cx.notify();
             });
-            self.tabs.push(Tab {
-                editor,
+            let tab = Tab {
+                editor: Some(editor),
+                saved: None,
                 stamp: stamp(&p),
                 path: p,
                 dirty,
@@ -750,13 +750,23 @@ impl Workspace {
                 original,
                 large,
                 crlf,
-                _events: events,
-            });
-            self.tabs.len() - 1
+                _events: Some(events),
+            };
+            self.warm_file(&tab.path, cx);
+            if std::env::var_os("FOLIO_METRICS").is_some() {
+                eprintln!("folio.buffer")
+            }
+            if let Some(i) = existing {
+                self.tabs[i] = tab;
+                i
+            } else {
+                self.tabs.push(tab);
+                self.tabs.len() - 1
+            }
         };
         self.select(i, w, cx);
         if jump {
-            self.tabs[i].editor.update(cx, |e, cx| {
+            self.tabs[i].editor().update(cx, |e, cx| {
                 let line = h.line.min(e.text().lines_len().saturating_sub(1));
                 let row = e.text().slice_line(line).to_string();
                 let count = row[..row.floor_char_boundary(h.col.min(row.len()))]
@@ -767,7 +777,7 @@ impl Workspace {
         }
     }
     fn check_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        for tab in &mut self.tabs {
+        for tab in self.tabs.iter_mut().filter(|t| t.saved.is_none()) {
             let now = stamp(&tab.path);
             if now == tab.stamp {
                 continue;
@@ -782,7 +792,7 @@ impl Workspace {
                     tab.large = large;
                     tab.crlf = text.contains("\r\n");
                     tab.conflict = false;
-                    tab.editor.update(cx, |e, cx| {
+                    tab.editor().update(cx, |e, cx| {
                         let pos = e.cursor_position();
                         e.set_value(text, w, cx);
                         if (pos.line as usize) < e.text().lines_len() {

@@ -23,6 +23,7 @@ impl Local {
             }
             let indices = roots
                 .iter()
+                .filter(|r| path.starts_with(r))
                 .filter_map(|r| Index::open(r).ok())
                 .collect::<Vec<_>>();
             definitions(&path, &src, offset, &indices)
@@ -68,27 +69,29 @@ impl DefinitionProvider for Local {
         text: &Rope,
         offset: usize,
         _: &mut Window,
-        cx: &mut App,
+        _: &mut App,
     ) -> Task<anyhow::Result<Vec<LocationLink>>> {
         let Some(range) = text.word_range(offset) else {
             return Task::ready(Ok(vec![]));
         };
-        let hits = self.candidates(text.clone(), range.start, cx);
+        // Resolve only on click, including when the symbol has never been indexed.
         let target = Range::new(
             text.offset_to_position(range.start),
             text.offset_to_position(range.end),
         );
-        cx.background_executor().spawn(async move {
-            if hits.await?.is_empty() {
-                return Ok(vec![]);
-            }
-            Ok(vec![LocationLink {
-                origin_selection_range: Some(target),
-                target_uri: "folio:definition".parse()?,
-                target_range: target,
-                target_selection_range: target,
-            }])
-        })
+        Task::ready(
+            "folio:definition"
+                .parse()
+                .map(|target_uri| {
+                    vec![LocationLink {
+                        origin_selection_range: Some(target),
+                        target_uri,
+                        target_range: target,
+                        target_selection_range: target,
+                    }]
+                })
+                .map_err(Into::into),
+        )
     }
 }
 pub(super) fn attach(editor: &mut EditorState, weak: WeakEntity<Workspace>, path: PathBuf) {
@@ -111,7 +114,7 @@ pub(super) fn attach(editor: &mut EditorState, weak: WeakEntity<Workspace>, path
                 };
                 s.select(i, w, cx);
                 s.tabs[i]
-                    .editor
+                    .editor()
                     .update(cx, |e, cx| e.set_cursor_position(pos, w, cx));
                 s.action(Definition, w, cx)
             });
