@@ -82,7 +82,12 @@ fn desktop(args: Vec<std::ffi::OsString>, smoke: bool) -> anyhow::Result<()> {
                     ..Default::default()
                 },
                 cx,
-                move |w, cx| cx.new(|cx| workspace::Workspace::new(paths, smoke, w, cx)),
+                move |w, cx| {
+                    if std::env::var_os("FOLIO_METRICS").is_some() {
+                        w.on_next_frame(|_, _| eprintln!("folio.frame"));
+                    }
+                    cx.new(|cx| workspace::Workspace::new(paths, smoke, w, cx))
+                },
             )
             .detach_and_log_err(cx);
             cx.activate(true);

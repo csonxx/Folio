@@ -330,6 +330,9 @@ impl Workspace {
                                 s.error(e)
                             } else {
                                 s.ready.insert(root);
+                                if std::env::var_os("FOLIO_METRICS").is_some() {
+                                    eprintln!("folio.index");
+                                }
                             }
                             if matches!(s.mode, Changes | Symbols) {
                                 s.filter(w, cx)

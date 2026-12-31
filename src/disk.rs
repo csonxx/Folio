@@ -250,8 +250,8 @@ fn git_with_spaces() -> Result<()> {
     )?;
     fs::write(&p, "changed\n")?;
     assert_eq!(head_text(&p)?, "hi\n");
-    assert_eq!(changes(root)[0].path, p);
-    assert_eq!(changes(&dir)[0].path, p);
+    assert_eq!(changes(root)[0].path.canonicalize()?, p);
+    assert_eq!(changes(&dir)[0].path.canonicalize()?, p);
     assert_eq!(git_choices(root, false)?.len(), 1);
     assert_eq!(git_choices(root, true)?.len(), 1);
     Ok(())

@@ -59,6 +59,12 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
             assert!(t.dirty);
             let path = t.path.clone();
             assert!(disk::draft(&path).exists());
+            // Reopen the buffer from its recovery copy before saving it.
+            let h = t.location(cx);
+            let i = s.active.take().unwrap();
+            s.tabs.remove(i);
+            s.open(h, true, w, cx);
+            assert!(s.current().unwrap().dirty);
             s.action(Save, w, cx);
             assert!(
                 fs::read_to_string(&path).unwrap().contains("Привет"),

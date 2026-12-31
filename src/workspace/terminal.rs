@@ -131,7 +131,9 @@ impl Render for Shell {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let screen = self.parser.screen();
         let (r, c) = screen.cursor_position();
-        col()
+        div()
+            .flex()
+            .flex_col()
             .id("pty")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
@@ -139,7 +141,7 @@ impl Render for Shell {
                 MouseButton::Left,
                 cx.listener(|s, _, w, cx| s.focus.focus(w, cx)),
             )
-            .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
                 let dy: f32 = e.delta.pixel_delta(px(16.)).y.into();
                 let pos = s
                     .parser
