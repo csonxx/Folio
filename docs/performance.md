@@ -66,10 +66,32 @@ Sample this process separately for resident memory. A stable live buffer count a
 
 Run `python3 scripts/edit_probe.py dist/Folio.app/Contents/MacOS/Folio` from the project directory. This launches the native editor with an isolated profile. A separate Python process creates a file, writes it in place, replaces it by rename, moves it, recreates it and deletes it. The desktop waits for its normal watcher, tree, draft and live-search updates. The smoke test reopens a recovered tab three times with an unresolved disk conflict. It also tests deferred drafts, line endings, nested directory changes, selecting files for replacement, undoing a replacement batch and saving a batch.
 
-Times include editor model updates or synchronous Save command execution. They exclude keyboard delivery and display latency. Each size uses 30 one-character insertions and ten saves. P95 uses nearest rank. External change samples include a 30 ms polling interval. Use multiple fresh processes for repeatability.
+Times cover editor model updates and foreground Save dispatch. The separate durable_us log measures elapsed time through verified completion with a 2 ms polling timer. It includes scheduling delay and does not guarantee power-loss durability. They exclude keyboard delivery and display latency. Each size uses 30 one-character insertions and ten saves. P95 uses nearest rank. External change samples include a 30 ms polling interval. Use multiple fresh processes for repeatability.
 
 ## Workspace reading
 
 Run `dist/Folio.app/Contents/MacOS/Folio --read-probe ROOT FILE SYMBOL`. Supply a file inside the workspace containing a known call. Folio uses an isolated temporary profile, places the cursor on the first occurrence, invokes definition and reference lookup, searches for the original filename and then runs text and symbol searches. Each stage prints first and final timing, including inventory work, sampled about every 25 ms. The probe rests for 30 seconds before exiting. Set `FOLIO_METRICS=1` for additional internal timers. This exercise opens files for reading and does not edit the project.
 
 A nonzero `FOLIO_SOAK_SECONDS` on the ordinary smoke test starts the window hidden. The loop performs a pair of verified temporary saves every 120 tab switches and emits a heartbeat. It exercises model and storage behavior without measuring visible rendering performance.
+
+## Regression checks
+
+Run from the repository root with a graphical session.
+
+```sh
+app=dist/Folio.app/Contents/MacOS/Folio
+FOLIO_AUDIT=1 "$app" --smoke
+python3 scripts/recovery_probe.py "$app" 100
+```
+
+The audit uses a hidden temporary workspace with Git. It checks staging after a preserved-timestamp swap, mixed line endings, rename state, conflict resolution, editing during a save, repeated saves, split focus, result stability, ignored dirty files and search dispatch with eight large drafts. The recovery script starts a fresh child per revision and terminates only its own child after observing a completed draft write. Each restart checks the previous revision against an externally changed file. This does not cover the interval before the first backup.
+
+For a Go module with at least 200 distinct, statically identifiable local package function calls, use the standard-library AST sampler. It only reads source. The text check uses independent case-sensitive line and byte-column matching on the same inventory for three project-specific terms. Inventory coverage and type resolution require additional checks.
+
+```sh
+go run scripts/go_samples.go "$MODULE" >target/go-sample.jsonl
+FOLIO_GO_SAMPLE="$PWD/target/go-sample.jsonl" cargo test --locked --release go_call_sample -- --nocapture
+FOLIO_TEXT_SAMPLE="$MODULE" cargo test --locked --release match_line_oracle -- --nocapture
+```
+
+On macOS and Windows, up to three completed inventories under recursive watchers are reusable for twenty seconds. Workspace change notifications invalidate them. The reading probe repeats the final global symbol and file query to show reuse separately from initial enumeration.

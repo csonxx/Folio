@@ -59,23 +59,89 @@ fn local_dir(path: &Path, import: &str) -> Option<PathBuf> {
             }
         })?
         .trim_matches('"');
-    let tail = if import == module {
-        ""
-    } else {
-        import.strip_prefix(module)?.strip_prefix('/')?
+    // A replace can redirect a package either inside this module or to a
+    // sibling. Never follow a manifest outside its own Git checkout.
+    let logical = root
+        .ancestors()
+        .find(|d| d.join(".git").exists())
+        .unwrap_or(root);
+    let boundary = logical.canonicalize().ok()?;
+    let relative = |m: &str| {
+        if import == m {
+            Some("")
+        } else {
+            import.strip_prefix(m)?.strip_prefix('/')
+        }
     };
-    if tail.contains(['\\', ':']) || tail.split('/').any(|p| matches!(p, "." | "..")) {
-        return None;
+    let mut best = relative(module).map(|tail| (module.len(), root.to_owned(), tail));
+    let mut block = false;
+    for line in manifest.lines() {
+        let line = line.split("//").next()?.trim();
+        if line == "replace (" {
+            block = true;
+            continue;
+        }
+        if line == ")" {
+            block = false;
+            continue;
+        }
+        let Some(rule) = line
+            .strip_prefix("replace ")
+            .or_else(|| block.then_some(line))
+        else {
+            continue;
+        };
+        let Some((left, right)) = rule.split_once("=>") else {
+            continue;
+        };
+        let left = left.trim().trim_matches('"');
+        let right = right.trim().trim_matches('"');
+        if !(right.starts_with("./") || right.starts_with("../")) || right.contains(['\\', ':']) {
+            continue;
+        }
+        if let Some(tail) = relative(left)
+            && best.as_ref().is_none_or(|(n, _, _)| left.len() >= *n)
+        {
+            best = Some((left.len(), root.join(right), tail));
+        }
     }
-    let dir = root.join(tail);
-    if !dir
-        .canonicalize()
-        .ok()?
-        .starts_with(root.canonicalize().ok()?)
+    let (_, dest, tail) = best?;
+    if tail.starts_with('/')
+        || tail.contains(['\\', ':'])
+        || tail.split('/').any(|p| matches!(p, "." | ".."))
     {
         return None;
     }
-    Some(dir)
+    let dir = dest.join(tail).canonicalize().ok()?;
+    if !dir.starts_with(&boundary)
+        || dir
+            .ancestors()
+            .take_while(|p| *p != boundary)
+            .any(|p| p.join(".git").exists())
+    {
+        return None;
+    }
+    Some(logical.join(dir.strip_prefix(boundary).ok()?))
+}
+
+#[test]
+fn sibling_replace_stays_in_checkout() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    for d in ["repo/.git", "repo/api", "repo/lib/sub", "outside"] {
+        fs::create_dir_all(root.join(d))?;
+    }
+    fs::write(
+        root.join("repo/api/go.mod"),
+        "module test/api\nreplace (\n test/lib => ../lib // local\n test/external => ../../outside\n)\n",
+    )?;
+    let file = root.join("repo/api/main.go");
+    assert_eq!(
+        local_dir(&file, "test/lib/sub"),
+        Some(root.join("repo/lib/sub"))
+    );
+    assert_eq!(local_dir(&file, "test/external"), None);
+    Ok(())
 }
 
 // Limit work at tab-open time independently of the size of a Go package.

@@ -451,14 +451,27 @@ fn bundled(path: &Path, src: &str) -> bool {
 }
 pub fn stamp(p: &Path) -> Option<(i64, i64)> {
     let m = fs::metadata(p).ok()?;
-    Some((
-        m.modified()
-            .ok()?
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_nanos() as i64,
-        m.len() as i64,
-    ))
+    let version = m
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as i64;
+    // An atomic replacement may copy mtime and length exactly.
+    #[cfg(unix)]
+    let version = {
+        use std::os::unix::fs::MetadataExt;
+        version
+            ^ (m.ino() as i64).rotate_left(13)
+            ^ m.ctime().rotate_left(31)
+            ^ m.ctime_nsec().rotate_left(42)
+    };
+    #[cfg(windows)]
+    let version = {
+        use std::os::windows::fs::MetadataExt;
+        version ^ (m.creation_time() as i64).rotate_left(13)
+    };
+    Some((version, m.len() as i64))
 }
 // Normalize only Windows paths. Backslashes are valid filename characters on Unix.
 fn db_path(relative: &str) -> std::borrow::Cow<'_, str> {
@@ -630,7 +643,11 @@ impl Index {
         let jobs = jobs.into_iter();
         let (send, receive) = std::sync::mpsc::sync_channel(2);
         let queue = std::sync::Mutex::new(jobs);
-        let workers = if total > 512 { 1 } else { 2.min(total) };
+        let workers = if total > 512 && filter.is_none() {
+            1
+        } else {
+            3.min(total)
+        };
         std::thread::scope(|scope| -> Result<()> {
             for _ in 0..workers {
                 let queue = &queue;
@@ -1792,5 +1809,101 @@ fn crlf_in_streamed_text() -> Result<()> {
         found.iter().map(|h| h.line).collect::<Vec<_>>(),
         [1000000, 2000001]
     );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn go_call_sample() -> Result<()> {
+    let Some(p) = std::env::var_os("FOLIO_GO_SAMPLE") else {
+        return Ok(());
+    };
+    let mut times = Vec::new();
+    let mut correct = 0;
+    let mut wrong = 0;
+    for row in fs::read_to_string(p)?.lines() {
+        let (path, offset, target, line, col): (PathBuf, usize, PathBuf, usize, usize) =
+            serde_json::from_str(row)?;
+        let src = fs::read_to_string(&path)?;
+        let start = std::time::Instant::now();
+        let hits = definitions(&path, &src, offset, &[])?;
+        times.push(start.elapsed().as_micros());
+        if hits.len() == 1 && confident(&path, &src, offset, &hits[0]) {
+            if hits[0].path == target && hits[0].line == line && hits[0].col == col {
+                correct += 1
+            } else {
+                wrong += 1
+            }
+        } else {
+            eprintln!(
+                "unresolved {}:{} -> {}",
+                path.display(),
+                offset,
+                target.display()
+            );
+        }
+    }
+    times.sort();
+    anyhow::ensure!(times.len() >= 200, "Insufficient samples");
+    println!(
+        "Go calls={} unique_correct={correct} wrong={wrong} p50_us={} p95_us={}",
+        times.len(),
+        times[times.len() / 2],
+        times[times.len() * 95 / 100]
+    );
+    anyhow::ensure!(
+        wrong == 0 && correct == times.len(),
+        "Incorrect or unresolved"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn match_line_oracle() -> Result<()> {
+    let Some(p) = std::env::var_os("FOLIO_TEXT_SAMPLE") else {
+        return Ok(());
+    };
+    let root = PathBuf::from(p);
+    let paths = files(&root);
+    for term in ["RunService", "CreateToken", "package drama"] {
+        let mut got = Vec::new();
+        SearchOptions {
+            sensitive: true,
+            ..Default::default()
+        }
+        .search_buffers(
+            paths.iter().map(|p| p.as_path()).collect(),
+            term,
+            false,
+            &AtomicBool::new(false),
+            &HashMap::new(),
+            usize::MAX,
+            |batch| got.extend(batch.into_iter().map(|h| (h.path, h.line, h.col))),
+        )?;
+        let mut expected = Vec::new();
+        for path in &paths {
+            if let Ok(s) = fs::read_to_string(path)
+                && !s.contains('\0')
+            {
+                for (n, line) in s.lines().enumerate() {
+                    if let Some(col) = line.find(term) {
+                        expected.push((path.clone(), n, col));
+                    }
+                }
+            }
+        }
+        got.sort();
+        println!(
+            "{term} files={} hits={} expected={}",
+            paths.len(),
+            got.len(),
+            expected.len()
+        );
+        anyhow::ensure!(
+            !got.is_empty() && got == expected,
+            "Line or column mismatch"
+        );
+    }
     Ok(())
 }

@@ -22,6 +22,7 @@ macro_rules! messages {
     }
 }
 messages! {
+Saving=>["Saving…","正在保存…","正在儲存…","กำลังบันทึก…","Сохранение…","Guardando…","Enregistrement…","Speichern…"];
 DockSearch=>["Dock or expand search","停靠或展开搜索","停靠或展開搜尋","ยึดหรือขยายการค้นหา","Закрепить или раскрыть поиск","Acoplar o ampliar búsqueda","Ancrer ou agrandir la recherche","Suche andocken oder vergrößern"];
 CompareDisk=>["Compare with disk","比较磁盘版本","比較磁碟版本","เทียบกับดิสก์","Сравнить с диском","Comparar con disco","Comparer au disque","Mit Datei vergleichen"];
 Missing=>["File removed or moved · Your copy is still open","文件已删除或移走，当前内容仍保留","檔案已刪除或移走，仍保留目前內容","ไฟล์ถูกลบหรือย้าย ยังมีสำเนาอยู่","Файл удалён или перемещён. Копия открыта","Archivo eliminado o movido. La copia sigue abierta","Fichier supprimé ou déplacé. Copie ouverte","Datei gelöscht oder verschoben. Kopie geöffnet"];

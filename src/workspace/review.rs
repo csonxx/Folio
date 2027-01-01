@@ -50,8 +50,18 @@ impl Workspace {
         let paths = self
             .grouped
             .iter()
+            .filter(|h| {
+                self.demand
+                    .as_ref()
+                    .is_some_and(|d| d.paths.iter().any(|v| v.binary_search(&h.path).is_ok()))
+            })
             .map(|h| h.path.clone())
             .collect::<std::collections::BTreeSet<_>>();
+        if paths.is_empty() {
+            self.error(self.t(Msg::Empty));
+            cx.notify();
+            return;
+        }
         let open = self
             .tabs
             .iter()
@@ -161,6 +171,7 @@ impl Workspace {
             self.open(Hit::file(edit.path.clone()), false, w, cx);
             let Some(t) = self.current().filter(|t| {
                 t.path == edit.path
+                    && !t.saving
                     && !t.conflict
                     && !t.large
                     && disk::hash(&t.editor().read(cx).value()) == edit.before
@@ -200,6 +211,7 @@ impl Workspace {
             let Some(i) = self.tabs.iter().position(|t| {
                 t.path == e.path
                     && t.dirty
+                    && !t.saving
                     && !t.conflict
                     && t.editor.is_some()
                     && disk::hash(&t.editor().read(cx).value()) == e.before
@@ -211,16 +223,8 @@ impl Workspace {
             };
             indices.push(i);
         }
-        for (i, e) in indices.into_iter().zip(std::mem::take(&mut self.batch)) {
-            if save {
-                let tab = &mut self.tabs[i];
-                if let Err(err) = tab.write(cx) {
-                    self.error(format!("{} · {err}", e.path.display()));
-                    self.batch.push(e);
-                } else if let Some(root) = self.roots.iter().find(|r| tab.path.starts_with(r)) {
-                    let _ = self.events.try_send(root.clone());
-                }
-            } else {
+        if !save {
+            for (i, e) in indices.into_iter().zip(std::mem::take(&mut self.batch)) {
                 let tab = &mut self.tabs[i];
                 tab.editor().update(cx, |state, cx| {
                     state.replace_ranges([(0..state.value().len(), e.after)], w, cx)
@@ -230,9 +234,79 @@ impl Workspace {
                     self.error(err)
                 }
             }
+            self.persist(cx);
+            cx.notify();
+            return;
         }
-        self.persist(cx);
-        cx.notify()
+        let mut inputs = Vec::new();
+        let mut editors = Vec::new();
+        for i in indices {
+            let t = &mut self.tabs[i];
+            t.saving = true;
+            editors.push(t.editor().clone());
+            inputs.push((
+                t.path.clone(),
+                t.original.clone(),
+                t.endings.clone(),
+                t.editor().read(cx).text().clone(),
+            ));
+        }
+        cx.notify();
+        cx.spawn_in(w, async move |this, cx| {
+            let stage = cx
+                .background_executor()
+                .spawn(async move {
+                    inputs
+                        .into_iter()
+                        .map(|(p, h, e, r)| disk::BatchFile::prepare(p, h, e.encode(r.to_string())))
+                        .collect::<anyhow::Result<Vec<_>>>()
+                })
+                .await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                let mut indices = Vec::new();
+                for editor in &editors {
+                    if let Some(i) = s
+                        .tabs
+                        .iter()
+                        .position(|t| t.editor.as_ref() == Some(editor))
+                    {
+                        s.tabs[i].saving = false;
+                        s.tabs[i].resave = false;
+                        indices.push(i);
+                    }
+                }
+                let result = stage.and_then(|files| {
+                    anyhow::ensure!(
+                        indices.len() == editors.len()
+                            && indices.len() == s.batch.len()
+                            && indices.iter().zip(&s.batch).all(|(&i, e)| {
+                                let t = &s.tabs[i];
+                                !t.conflict
+                                    && t.path == e.path
+                                    && disk::hash(&t.editor().read(cx).value()) == e.before
+                            }),
+                        "Batch changed"
+                    );
+                    disk::publish_batch(files)
+                });
+                match result {
+                    Ok(bodies) => {
+                        for (i, body) in indices.into_iter().zip(bodies) {
+                            s.tabs[i].accept_saved(&body);
+                            s.rescan(&s.tabs[i].path);
+                        }
+                        s.batch.clear();
+                    }
+                    Err(e) => {
+                        s.check_disk(w, cx);
+                        s.error(e);
+                    }
+                }
+                s.persist(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
     pub(super) fn snippet(&mut self, cx: &mut Context<Self>) {
         self.snippet.clear();

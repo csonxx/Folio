@@ -161,7 +161,14 @@ impl Workspace {
         on: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let tip = self.t(mode);
+        let tip = if mode == AllProjects {
+            self.scope.as_ref().map_or_else(
+                || self.t(mode).to_string(),
+                |p| format!("{} ⇄ {}", p.display(), self.t(mode)),
+            )
+        } else {
+            self.t(mode).to_string()
+        };
         row()
             .id(("switch", mode as usize))
             .h(px(23.))
@@ -177,7 +184,7 @@ impl Workspace {
             })
             .text_size(px(12.))
             .child(div().truncate().child(label))
-            .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
             .on_click(cx.listener(move |s, _, w, cx| {
                 let opt = &mut s.search_options;
                 match mode {
@@ -375,8 +382,14 @@ impl Workspace {
                     ))
                     .child(div().flex_1())
                     .child(div().flex_shrink_0().text_size(px(11.)).child(format!(
-                        "{n}{}",
-                        if self.busy {
+                        "{}/{}{}",
+                        if n == 0 {
+                            0
+                        } else {
+                            self.selected.min(n - 1) + 1
+                        },
+                        n,
+                        if self.busy || self.demand.as_ref().is_some_and(|d| d.indexing) {
                             "…"
                         } else if n == self.limit {
                             "+"
@@ -947,6 +960,8 @@ impl Render for Workspace {
             .unwrap_or_default();
         let state = if t.is_some_and(|t| t.conflict) {
             self.t(Conflict)
+        } else if t.is_some_and(|t| t.saving) {
+            self.t(Saving)
         } else if t.is_some_and(|t| t.large) {
             self.t(Large)
         } else {
@@ -957,7 +972,16 @@ impl Render for Workspace {
             .as_ref()
             .and_then(|p| self.tabs.iter().position(|t| &t.path == p));
         let main = if side == self.active && side.is_some() && self.tabs.len() > 1 {
-            (0..self.tabs.len()).find(|i| Some(*i) != side && self.tabs[*i].saved.is_none())
+            self.tabs
+                .iter()
+                .position(|t| {
+                    Some(&t.path) == self.primary.as_ref()
+                        && t.saved.is_none()
+                        && self.secondary.as_ref() != Some(&t.path)
+                })
+                .or_else(|| {
+                    (0..self.tabs.len()).find(|i| Some(*i) != side && self.tabs[*i].saved.is_none())
+                })
         } else {
             self.active
         };
@@ -1129,6 +1153,14 @@ impl Render for Workspace {
                         .text_size(px(12.))
                         .child(self.t(Terminal))
                         .child(format!("×{}", self.shells.len() + 1))
+                        .when_some(self.shell.as_ref(), |d, sh| {
+                            d.child(
+                                div()
+                                    .max_w(px(width * 0.45))
+                                    .truncate()
+                                    .child(sh.read(cx).dir.display().to_string()),
+                            )
+                        })
                         .child(self.button(NewShell, "plus", cx))
                         .child(self.button(NextShell, "arrow-right", cx))
                         .child(div().flex_1())

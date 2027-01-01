@@ -158,6 +158,7 @@ impl Workspace {
     pub(super) fn remove_root(&mut self, path: &Path) {
         self.roots.retain(|p| p != path);
         self.snapshots.remove(path);
+        self.inventories.clear();
         self.demand = None;
         self.watchers.remove(path);
         self.tree.target = None;
@@ -376,6 +377,15 @@ impl Workspace {
             cx.notify();
             return;
         }
+        self.relocated(from, to, w, cx);
+    }
+    pub(super) fn relocated(
+        &mut self,
+        from: &Path,
+        to: Option<PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.tree.edit = None;
         self.tree.target = None;
         self.info.clear();
@@ -409,6 +419,10 @@ impl Workspace {
                 }
             });
         }
+        self.pins = self.pins.iter().filter_map(|p| remap(p)).collect();
+        self.recent = self.recent.iter().filter_map(|p| remap(p)).collect();
+        self.transient = self.transient.as_ref().and_then(|p| remap(p));
+        self.primary = self.primary.as_ref().and_then(|p| remap(p));
         let mut active = self.current().and_then(|t| remap(&t.path));
         let secondary = self.secondary.as_ref().and_then(|p| remap(p));
         for tab in &mut self.tabs {

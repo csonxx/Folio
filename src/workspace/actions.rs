@@ -19,6 +19,9 @@ impl Workspace {
                 *n != i
                     && t.editor.is_some()
                     && !t.dirty
+                    && !t.saving
+                    && !t.edited
+                    && !(self.secondary.is_some() && self.primary.as_ref() == Some(&t.path))
                     && !t.conflict
                     && self.secondary.as_ref() != Some(&t.path)
                     && !self.pins.contains(&t.path)
@@ -411,7 +414,9 @@ impl Workspace {
                                 w.defer(cx, move |w, cx| {
                                     let _ = owner.update(cx, |s, cx| {
                                         if s.current().is_some_and(|t| t.editor() == &editor) {
-                                            s.save_current(w, cx);
+                                            if let Some(i) = s.active {
+                                                s.save_async(i, w, cx);
+                                            }
                                             cx.notify()
                                         }
                                     });
@@ -473,22 +478,22 @@ impl Workspace {
     }
     pub(super) fn git_stage(&mut self, stage: bool, w: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.current() else { return };
-        if t.dirty || t.conflict {
+        if t.dirty || t.conflict || t.large {
             self.error(self.t(Unsaved));
             return;
         }
         let path = t.path.clone();
+        let expected = t.original.clone();
         cx.spawn_in(w, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    if stage {
+                        return disk::stage_checked(&path, &expected);
+                    }
                     let root = path.parent().unwrap();
-                    let args: &[&str] = if stage {
-                        &["--literal-pathspecs", "add"]
-                    } else {
-                        &["--literal-pathspecs", "restore", "--staged"]
-                    };
-                    disk::git(root, args, Some(&path))
+                    let args = ["--literal-pathspecs", "restore", "--staged"];
+                    disk::git(root, &args, Some(&path))
                 })
                 .await;
             let _ = this.update_in(cx, |s, w, cx| {

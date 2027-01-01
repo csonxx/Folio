@@ -66,11 +66,15 @@ fn main() -> anyhow::Result<()> {
 }
 #[cfg(feature = "desktop")]
 fn desktop(args: Vec<std::ffi::OsString>, smoke: bool) -> anyhow::Result<()> {
+    let _profile = disk::lock_profile()?;
     let paths = args
         .iter()
         .filter_map(|p| std::path::Path::new(p).canonicalize().ok())
         .collect::<Vec<_>>();
-    let hidden = smoke && std::env::var_os("FOLIO_SOAK_SECONDS").is_some();
+    let hidden = smoke
+        && (std::env::var_os("FOLIO_SOAK_SECONDS").is_some()
+            || std::env::var_os("FOLIO_AUDIT").is_some())
+        || recovery_probe();
     gpui_kit::application()
         .with_assets(filetypes::Assets)
         .run(move |cx| {
@@ -120,4 +124,14 @@ fn desktop(args: Vec<std::ffi::OsString>, smoke: bool) -> anyhow::Result<()> {
             }
         });
     Ok(())
+}
+
+#[cfg(feature = "desktop")]
+fn recovery_probe() -> bool {
+    std::env::var_os("FOLIO_RECOVERY_PROBE").is_some()
+        && std::env::var_os("FOLIO_HOME")
+            .map(std::path::PathBuf::from)
+            .is_some_and(|dir| {
+                dir.starts_with(std::env::temp_dir()) && dir.join("probe.flag").is_file()
+            })
 }

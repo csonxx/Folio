@@ -123,7 +123,7 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
             s.tabs.remove(i);
             s.open(h, true, w, cx);
             assert!(s.current().unwrap().dirty);
-            s.action(Save, w, cx);
+            s.save_current(w, cx);
             assert!(
                 fs::read_to_string(&path).unwrap().contains("Привет"),
                 "{}",
@@ -403,7 +403,7 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
                                 e.replace_ranges([(0..e.value().len(), body)], w, cx)
                             });
                             s.tabs[s.active.unwrap()].refresh_dirty(cx);
-                            s.action(Save, w, cx);
+                            s.save_current(w, cx);
                             assert_eq!(
                                 fs::read_to_string(&s.current().unwrap().path).unwrap(),
                                 body
@@ -470,6 +470,10 @@ pub(super) fn edit_test(w: &mut Window, cx: &mut Context<Workspace>) {
         wait_for!("edit", |s, _| s.current().unwrap().dirty);
         this.update_in(cx, |s, w, cx| {
             s.action(Save, w, cx);
+        })
+        .unwrap();
+        wait_for!("saved", |s, _| !s.current().unwrap().saving);
+        this.update_in(cx, |s, _w, _cx| {
             assert_eq!(fs::read_to_string(&file).unwrap(), "本地 alpha\r\n");
             assert!(!s.current().unwrap().dirty);
         })
@@ -482,10 +486,19 @@ pub(super) fn edit_test(w: &mut Window, cx: &mut Context<Workspace>) {
         wait_for!("atomic replacement", |s, cx| s.current().unwrap().body(cx)
             == "delta\r\n");
         println!("external rename");
-        wait_for!("renamed", |s, _| s.current().unwrap().conflict
-            && s.rows.iter().any(|r| base(&r.path) == "renamed.txt")
+        wait_for!("renamed", |s, _| (if cfg!(unix) {
+            base(&s.current().unwrap().path) == "renamed.txt" && !s.current().unwrap().conflict
+        } else {
+            s.current().unwrap().conflict
+        }) && s
+            .rows
+            .iter()
+            .any(|r| base(&r.path) == "renamed.txt")
             && !s.rows.iter().any(|r| r.path == file));
         println!("external recreate");
+        wait_for!("reappeared", |s, _| s.rows.iter().any(|r| r.path == file));
+        this.update_in(cx, |s, w, cx| s.open(Hit::file(file.clone()), false, w, cx))
+            .unwrap();
         wait_for!("recreated", |s, cx| !s.current().unwrap().conflict
             && s.current().unwrap().body(cx) == "clean\n");
         this.update_in(cx, |s, w, cx| {
@@ -593,6 +606,10 @@ pub(super) fn edit_test(w: &mut Window, cx: &mut Context<Workspace>) {
             .unwrap();
             this.update_in(cx, |s, w, cx| {
                 s.action(if turn == 0 { UndoBatch } else { SaveBatch }, w, cx);
+            })
+            .unwrap();
+            wait_for!("batch finished", |s, _| !s.tabs.iter().any(|t| t.saving));
+            this.update_in(cx, |s, _w, _cx| {
                 assert!(s.batch.is_empty(), "{}", s.info);
                 for (name, sep) in [("unix.txt", "\n"), ("windows.txt", "\r\n")] {
                     assert_eq!(
@@ -635,10 +652,22 @@ pub(super) fn edit_test(w: &mut Window, cx: &mut Context<Workspace>) {
                     this.update_in(cx, |s, w, cx| {
                         assert!(s.current().unwrap().dirty);
                         s.action(Save, w, cx);
-                        assert!(!s.current().unwrap().dirty);
                     })
                     .unwrap();
                     saves.push(start.elapsed().as_micros());
+                    for _ in 0..1000 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(2))
+                            .await;
+                        if this
+                            .update(cx, |s, _| !s.current().unwrap().saving)
+                            .unwrap()
+                        {
+                            break;
+                        }
+                    }
+                    assert!(this.update(cx, |s, _| !s.current().unwrap().dirty).unwrap());
+                    println!("durable_us={}", start.elapsed().as_micros());
                     assert_eq!(fs::metadata(&path).unwrap().len() as usize, size + n + 1);
                 }
             }
@@ -680,7 +709,7 @@ pub(super) fn read_probe(w: &mut Window, cx: &mut Context<Workspace>) {
         for (mode,all,term) in [
             (Definition,false,String::new()),(Refs,false,String::new()),(Refs,true,String::new()),
             (Files,true,format!("{}/{}",tail[1],tail[0])),(Search,false,query.clone()),(Search,true,query.clone()),
-            (Symbols,false,query.clone()),(Symbols,true,query.clone())
+            (Symbols,false,query.clone()),(Symbols,true,query.clone()),(Symbols,true,query.clone()),(Files,true,format!("{}/{}",tail[1],tail[0]))
         ]{
             let started=std::time::Instant::now();
             println!("start {:?} all={all} {:?}",mode,start.elapsed());
@@ -712,4 +741,332 @@ pub(super) fn read_probe(w: &mut Window, cx: &mut Context<Workspace>) {
         cx.background_executor().timer(Duration::from_secs(30)).await;
         this.update(cx,|_,cx|cx.quit()).unwrap();
     }).detach();
+}
+
+pub(super) fn audit(w: &mut Window, cx: &mut Context<Workspace>) {
+    cx.spawn_in(w, async move |this, cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(400))
+            .await;
+        let dir = this
+            .update_in(cx, |s, w, cx| {
+                let root = s.roots[0].clone();
+                let p = root.join("mix.txt");
+                fs::write(&p, "a\r\nb\nc\r\n").unwrap();
+                s.open(Hit::file(p.clone()), false, w, cx);
+                s.current()
+                    .unwrap()
+                    .editor()
+                    .clone()
+                    .update(cx, |e, cx| e.insert("x", w, cx));
+                s.tabs[s.active.unwrap()].refresh_dirty(cx);
+                s.save_current(w, cx);
+                assert_eq!(fs::read_to_string(&p).unwrap(), "xa\r\nb\nc\r\n");
+                println!("mixed={:?}", fs::read_to_string(&p).unwrap());
+                s.action(PinTab, w, cx);
+                let q = root.join("new.txt");
+                s.relocate(&p, Some(q.clone()), w, cx);
+                assert!(s.pins.contains(&q) && !s.pins.contains(&p) && !s.recent.contains(&p));
+                println!(
+                    "rename pinned={} old_pin={} stale_recent={}",
+                    s.pins.contains(&q),
+                    s.pins.contains(&p),
+                    s.recent.contains(&p)
+                );
+                let p = root.join("recover.txt");
+                fs::write(&p, "orig").unwrap();
+                s.open(Hit::file(p.clone()), false, w, cx);
+                s.current()
+                    .unwrap()
+                    .editor()
+                    .clone()
+                    .update(cx, |e, cx| e.set_value("mine", w, cx));
+                s.tabs[s.active.unwrap()].refresh_dirty(cx);
+                s.flush(cx);
+                fs::write(&p, "change outside").unwrap();
+                let i = s.active.take().unwrap();
+                s.tabs[i] = Tab::deferred(Hit::file(p.clone()));
+                s.select(i, w, cx);
+                println!(
+                    "recovered={:?} conflict={}",
+                    s.current().unwrap().body(cx),
+                    s.current().unwrap().conflict
+                );
+                s.current()
+                    .unwrap()
+                    .editor()
+                    .clone()
+                    .update(cx, |e, cx| e.set_value("change outside", w, cx));
+                s.tabs[i].refresh_dirty(cx);
+                s.check_disk(w, cx);
+                assert!(!s.current().unwrap().dirty && !s.current().unwrap().conflict);
+                println!(
+                    "manual resolve matches_disk={} dirty={} conflict={}",
+                    s.current().unwrap().body(cx) == fs::read_to_string(&p).unwrap(),
+                    s.current().unwrap().dirty,
+                    s.current().unwrap().conflict
+                );
+                let g = root.join("stage.txt");
+                disk::git(&root, &["init", "-q"], None).unwrap();
+                fs::write(&g, "shown").unwrap();
+                s.open(Hit::file(g.clone()), false, w, cx);
+                let ts = fs::metadata(&g).unwrap().modified().unwrap();
+                let swap = root.join("tmp");
+                fs::write(&swap, "other").unwrap();
+                fs::File::open(&swap).unwrap().set_modified(ts).unwrap();
+                fs::rename(&swap, &g).unwrap();
+                println!(
+                    "stage user sees={:?} disk={:?} conflict={}",
+                    s.current().unwrap().body(cx),
+                    fs::read_to_string(&g).unwrap(),
+                    s.current().unwrap().conflict
+                );
+                s.action(StageFile, w, cx);
+                root
+            })
+            .unwrap();
+        cx.background_executor()
+            .timer(Duration::from_millis(1100))
+            .await;
+        this.update_in(cx, |s, _w, cx| {
+            assert!(disk::git(&dir, &["show", ":stage.txt"], None).is_err());
+            assert_eq!(s.current().unwrap().body(cx), "other");
+            disk::stage_checked(&dir.join("stage.txt"), &disk::hash("other")).unwrap();
+            assert_eq!(
+                disk::git(&dir, &["show", ":stage.txt"], None).unwrap(),
+                "other"
+            );
+            println!(
+                "git index={:?} editor={:?}",
+                disk::git(&dir, &["show", ":stage.txt"], None),
+                s.current().unwrap().body(cx)
+            );
+        })
+        .unwrap();
+        macro_rules! delay {
+            ($ms:expr) => {
+                cx.background_executor()
+                    .timer(Duration::from_millis($ms))
+                    .await
+            };
+        }
+        // A new keystroke while the old save is syncing must survive, and
+        // repeated saves must publish the latest requested revision in order.
+        this.update_in(cx, |s, w, cx| {
+            let p = dir.join("inflight.txt");
+            fs::write(&p, "old").unwrap();
+            s.open(Hit::file(p), false, w, cx);
+            for value in ["first", "next"] {
+                s.current().unwrap().editor().update(cx, |e, cx| {
+                    e.replace_ranges([(0..e.value().len(), value)], w, cx)
+                });
+                s.tabs[s.active.unwrap()].refresh_dirty(cx);
+                if value == "first" {
+                    s.action(Save, w, cx);
+                }
+            }
+        })
+        .unwrap();
+        delay!(600);
+        this.update_in(cx, |s, w, cx| {
+            let t = s.current().unwrap();
+            assert_eq!(fs::read_to_string(&t.path).unwrap(), "first");
+            assert!(t.dirty && t.body(cx) == "next");
+            s.action(Save, w, cx);
+            s.current().unwrap().editor().update(cx, |e, cx| {
+                e.replace_ranges([(0..e.value().len(), "latest")], w, cx)
+            });
+            s.tabs[s.active.unwrap()].refresh_dirty(cx);
+            s.action(Save, w, cx);
+        })
+        .unwrap();
+        delay!(750);
+        this.update_in(cx, |s, w, cx| {
+            let t = s.current().unwrap();
+            assert_eq!(fs::read_to_string(&t.path).unwrap(), "latest");
+            assert!(!t.dirty && !t.conflict);
+            let saved = t.path.clone();
+            s.action(Split, w, cx);
+            let primary = s.primary.clone();
+            let secondary = s.tabs.iter().position(|t| t.path == saved).unwrap();
+            s.select(secondary, w, cx);
+            assert_eq!(primary, s.primary);
+            assert!(s.primary != s.secondary);
+            s.action(Split, w, cx);
+            println!("Save during edits, repeated saves and split focus OK");
+        })
+        .unwrap();
+        this.update_in(cx, |s, w, cx| {
+            let p = dir.join("list.txt");
+            fs::write(&p, "MyNeedle\n".repeat(30)).unwrap();
+            fs::write(dir.join(".folioignore"), "private.txt\n").unwrap();
+            fs::write(dir.join("private.txt"), "HiddenNeedle\n").unwrap();
+            s.open(Hit::file(p), false, w, cx);
+            s.action(Search, w, cx);
+            s.query.update(cx, |e, cx| e.set_value("MyNeedle", w, cx));
+            s.filter(w, cx);
+        })
+        .unwrap();
+        delay!(700);
+        this.update_in(cx, |s, w, cx| {
+            assert_eq!(s.hits.len(), 30);
+            s.choose(19, w, cx);
+            println!(
+                "selected before unrelated change={} row={}",
+                s.selected + 1,
+                s.hits[s.selected].line + 1
+            );
+            fs::write(dir.join("unrelated.txt"), "irrelevant").unwrap();
+        })
+        .unwrap();
+        delay!(800);
+        this.update_in(cx, |s, w, cx| {
+            println!(
+                "selected after unrelated change={} row={} total={}",
+                s.selected + 1,
+                s.hits[s.selected].line + 1,
+                s.hits.len()
+            );
+            s.action(NextMatch, w, cx);
+            assert_eq!(s.hits[s.selected].line, 20);
+            println!(
+                "next in list={} row={}",
+                s.selected + 1,
+                s.hits[s.selected].line + 1
+            );
+            s.query
+                .update(cx, |e, cx| e.set_value("HiddenNeedle", w, cx));
+            s.filter(w, cx);
+        })
+        .unwrap();
+        delay!(500);
+        this.update_in(cx, |s, w, cx| {
+            println!("ignored clean hits={}", s.hits.len());
+            s.open(Hit::file(dir.join("private.txt")), false, w, cx);
+            s.current()
+                .unwrap()
+                .editor()
+                .clone()
+                .update(cx, |e, cx| e.insert("x ", w, cx));
+        })
+        .unwrap();
+        delay!(650);
+        this.update_in(cx, |s, w, cx| {
+            assert!(s.hits.is_empty());
+            println!("ignored dirty hits={}", s.hits.len());
+            s.review(w, cx);
+        })
+        .unwrap();
+        delay!(400);
+        this.update_in(cx, |s, w, cx| {
+            assert!(s.edits.is_empty());
+            println!(
+                "ignored selected in replacement={}",
+                s.edits
+                    .iter()
+                    .any(|e| e.enabled && e.path == dir.join("private.txt"))
+            );
+            s.action(Explorer, w, cx);
+            let body =
+                "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n".repeat(32768);
+            for n in 0..8 {
+                let p = dir.join(format!("edit-{n}.txt"));
+                fs::write(&p, &body).unwrap();
+                s.open(Hit::file(p), false, w, cx);
+                s.current()
+                    .unwrap()
+                    .editor()
+                    .clone()
+                    .update(cx, |e, cx| e.insert("x", w, cx));
+                s.tabs[s.active.unwrap()].refresh_dirty(cx);
+            }
+            s.action(Search, w, cx);
+            s.query.update(cx, |e, cx| e.set_value("NoSuchWord", w, cx));
+            s.filter(w, cx);
+        })
+        .unwrap();
+        delay!(1800);
+        this.update_in(cx, |s, w, cx| {
+            for round in 0..2 {
+                let mut times = Vec::new();
+                for _ in 0..12 {
+                    let t = std::time::Instant::now();
+                    s.filter(w, cx);
+                    times.push(t.elapsed().as_micros());
+                }
+                times.sort();
+                println!(
+                    "filter round={round} dirty={} p50_us={} max_us={}",
+                    s.tabs.iter().filter(|t| t.dirty).count(),
+                    times[5],
+                    times[11]
+                );
+                let t = std::time::Instant::now();
+                s.flush(cx);
+                println!("flush us={}", t.elapsed().as_micros());
+                if round == 0 {
+                    for tab in &mut s.tabs {
+                        if tab
+                            .path
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with("edit-")
+                        {
+                            tab.write(cx).unwrap();
+                        }
+                    }
+                }
+            }
+            println!("Folio audit OK");
+            cx.quit()
+        })
+        .unwrap()
+    })
+    .detach();
+}
+
+// The parent kills this process only after the ordinary draft timer commits.
+// Each launch must read the preceding revision before generating a new one.
+pub(super) fn recovery(w: &mut Window, cx: &mut Context<Workspace>) {
+    cx.spawn_in(w, async move |this, cx| {
+        let n: usize = std::env::var("FOLIO_RECOVERY_PROBE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let p = this
+            .update_in(cx, |s, w, cx| {
+                let t = s.current().unwrap();
+                assert!(t.path.ends_with("recovery.txt"));
+                assert_eq!(t.body(cx), format!("revision {n} 中文\n"));
+                if n > 0 {
+                    assert!(t.dirty && t.conflict);
+                }
+                let p = t.path.clone();
+                t.editor().update(cx, |e, cx| {
+                    e.replace_ranges(
+                        [(0..e.value().len(), format!("revision {} 中文\n", n + 1))],
+                        w,
+                        cx,
+                    )
+                });
+                p
+            })
+            .unwrap();
+        for _ in 0..200 {
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+            if disk::recovered(&p)
+                .unwrap()
+                .is_some_and(|d| d.body == format!("revision {} 中文\n", n + 1))
+            {
+                println!("ready {n}");
+                std::io::Write::flush(&mut std::io::stdout()).unwrap();
+                return;
+            }
+        }
+        panic!("no draft");
+    })
+    .detach();
 }

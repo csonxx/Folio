@@ -26,6 +26,10 @@ pub struct Session {
     pub outline_open: bool,
 }
 pub fn persist(path: &Path, content: &[u8]) -> Result<()> {
+    prepare_profile(path, content)?.persist(path)?;
+    Ok(())
+}
+pub fn prepare_profile(path: &Path, content: &[u8]) -> Result<tempfile::NamedTempFile> {
     let dir = path.parent().unwrap();
     fs::create_dir_all(dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
@@ -33,8 +37,7 @@ pub fn persist(path: &Path, content: &[u8]) -> Result<()> {
     if let Ok(m) = fs::metadata(path) {
         temp.as_file().set_permissions(m.permissions())?;
     }
-    temp.persist(path)?;
-    Ok(())
+    Ok(temp)
 }
 pub fn session() -> PathBuf {
     home().join("workspace.json")
@@ -62,6 +65,10 @@ pub fn unchanged(p: &Path, expected: &str) -> bool {
     !p.is_symlink() && read(p).is_ok_and(|(text, large)| !large && hash(&text) == expected)
 }
 pub fn save(p: &Path, expected: &str, body: &str) -> Result<()> {
+    let temp = prepare_save(p, expected, body)?;
+    publish(p, expected, temp)
+}
+pub fn prepare_save(p: &Path, expected: &str, body: &str) -> Result<tempfile::NamedTempFile> {
     ensure!(unchanged(p, expected), "File changed");
     ensure!(
         !p.is_symlink() && !fs::metadata(p)?.permissions().readonly(),
@@ -76,6 +83,10 @@ pub fn save(p: &Path, expected: &str, body: &str) -> Result<()> {
     rustix::fs::fsync(tmp.as_file())?;
     #[cfg(not(unix))]
     tmp.as_file().sync_data()?;
+    Ok(tmp)
+}
+pub fn publish(p: &Path, expected: &str, tmp: tempfile::NamedTempFile) -> Result<()> {
+    ensure!(!fs::metadata(p)?.permissions().readonly(), "Read only");
     ensure!(unchanged(p, expected), "File changed");
     tmp.persist(p)?;
     let _ = fs::remove_file(draft(p));
@@ -417,5 +428,242 @@ fn never_recreate_or_truncate_on_save() -> Result<()> {
     fs::File::create(&p)?.set_len(17 * 1024 * 1024)?;
     assert!(save(&p, &hash("before"), "mine").is_err());
     assert_eq!(fs::metadata(p)?.len(), 17 * 1024 * 1024);
+    Ok(())
+}
+
+// Stage only the verified buffer version. A subsequent edit must stay unstaged.
+// Use Git's path-aware clean filters, without reopening the worktree as input.
+pub fn stage_checked(p: &Path, expected: &str) -> Result<String> {
+    let top = git(p.parent().unwrap(), &["rev-parse", "--show-toplevel"], None)?;
+    let dir = PathBuf::from(top.trim_end_matches(['\n', '\r'])).canonicalize()?;
+    let root = dir.as_path();
+    let path = p.canonicalize()?;
+    let rel = path.strip_prefix(root)?;
+    #[cfg(windows)]
+    let rel = rel
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Invalid path"))?
+        .replace('\\', "/");
+    let (body, large) = read(p)?;
+    ensure!(
+        !large && !p.is_symlink() && hash(&body) == expected,
+        "File changed"
+    );
+    let entry = git(
+        root,
+        &["--literal-pathspecs", "ls-files", "--stage"],
+        Some(rel.as_ref()),
+    )?;
+    ensure!(entry.lines().count() <= 1, "Resolve the Git conflict first");
+    if entry.is_empty() {
+        let status = std::process::Command::new("git")
+            .current_dir(root)
+            .args(["check-ignore", "-q", "--"])
+            .arg(&rel)
+            .status()?;
+        ensure!(status.code() == Some(1), "File ignored by Git");
+    }
+
+    let mut input = tempfile::tempfile()?;
+    input.write_all(body.as_bytes())?;
+    std::io::Seek::rewind(&mut input)?;
+    let out = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["hash-object", "-w", "--stdin", "--path"])
+        .arg(&rel)
+        .stdin(input)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = std::str::from_utf8(&out.stdout)?.trim();
+    let mode = if entry.starts_with("100755 ") {
+        "100755"
+    } else {
+        "100644"
+    };
+    #[cfg(unix)]
+    let mode = if git(root, &["config", "--bool", "core.filemode"], None)
+        .is_ok_and(|v| v.trim() == "true")
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(p)?.permissions().mode() & 0o100 != 0 {
+            "100755"
+        } else {
+            "100644"
+        }
+    } else {
+        mode
+    };
+    ensure!(unchanged(p, expected), "File changed");
+    let out = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["update-index", "--add", "--cacheinfo", mode, id])
+        .arg(&rel)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::new())
+}
+
+// One writer per profile. Additional application processes get a recoverable
+// profile of their own, including a stable namespace for drafts and sessions.
+#[cfg(feature = "desktop")]
+pub fn lock_profile() -> Result<fs::File> {
+    let base = home();
+    for n in 0..128 {
+        let dir = if n == 0 {
+            base.clone()
+        } else {
+            base.join(format!("instance-{n}"))
+        };
+        fs::create_dir_all(&dir)?;
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("instance.lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {
+                if n > 0 {
+                    crate::index::DATA_OVERRIDE
+                        .set(dir)
+                        .map_err(|_| anyhow::anyhow!("Profile busy"))?;
+                }
+                return Ok(lock);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("All profiles are busy")
+}
+
+// A multi-file rename cannot be atomic. Prepare all writes first, retain the
+// original bytes, and only roll back a file if it still contains our write.
+pub struct BatchFile {
+    path: PathBuf,
+    expected: String,
+    before: String,
+    after: String,
+    tmp: tempfile::NamedTempFile,
+}
+impl BatchFile {
+    pub fn prepare(path: PathBuf, expected: String, after: String) -> Result<Self> {
+        let (before, large) = read(&path)?;
+        ensure!(
+            !large && hash(&before) == expected,
+            "Changed: {}",
+            path.display()
+        );
+        let tmp = prepare_save(&path, &expected, &after)?;
+        Ok(Self {
+            path,
+            expected,
+            before,
+            after,
+            tmp,
+        })
+    }
+}
+pub fn publish_batch(files: Vec<BatchFile>) -> Result<Vec<String>> {
+    for f in &files {
+        ensure!(
+            unchanged(&f.path, &f.expected),
+            "Changed: {}",
+            f.path.display()
+        );
+    }
+    let mut done = Vec::<(PathBuf, String, String)>::new();
+    for f in files {
+        let result = (|| -> Result<()> {
+            ensure!(
+                unchanged(&f.path, &f.expected) && !fs::metadata(&f.path)?.permissions().readonly(),
+                "File changed"
+            );
+            f.tmp.persist(&f.path)?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let mut errors = vec![format!("{} · {e}", f.path.display())];
+            for (path, before, after) in done.into_iter().rev() {
+                let expected = hash(&after);
+                let restore = prepare_save(&path, &expected, &before).and_then(|tmp| {
+                    ensure!(unchanged(&path, &expected), "File changed");
+                    tmp.persist(&path)?;
+                    Ok(())
+                });
+                if let Err(e) = restore {
+                    errors.push(format!("Rollback {} · {e}", path.display()));
+                }
+            }
+            anyhow::bail!("{}", errors.join(" · "));
+        }
+        done.push((f.path, f.before, f.after));
+    }
+    Ok(done
+        .into_iter()
+        .map(|(p, _, after)| {
+            let _ = fs::remove_file(draft(&p));
+            after
+        })
+        .collect())
+}
+
+#[test]
+fn batch_preflight_detects_external_change() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut files = Vec::new();
+    for name in ["first", "second"] {
+        let path = temp.path().join(name);
+        fs::write(&path, "before")?;
+        files.push(BatchFile::prepare(path, hash("before"), "after".into())?);
+    }
+    fs::write(temp.path().join("second"), "external")?;
+    assert!(publish_batch(files).is_err());
+    assert_eq!(fs::read_to_string(temp.path().join("first"))?, "before");
+    assert_eq!(fs::read_to_string(temp.path().join("second"))?, "external");
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn identity(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(p).ok()?;
+    (m.is_file() && m.nlink() == 1).then(|| (m.dev(), m.ino()))
+}
+
+#[test]
+fn exact_stage_honors_filters_and_ignored_files() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let root = d.path().canonicalize()?;
+    git(&root, &["init", "-q"], None)?;
+    fs::write(root.join(".gitattributes"), "*.txt text eol=lf\n")?;
+    fs::write(root.join(".gitignore"), "secret.txt\n")?;
+    let sub = root.join("sub dir");
+    fs::create_dir(&sub)?;
+    fs::write(root.join("demo 1.txt"), "other\n")?;
+    let p = sub.join("demo 1.txt");
+    fs::write(&p, "expected\r\n")?;
+    stage_checked(&p, &hash("expected\r\n"))?;
+    fs::write(&p, "external\r\n")?;
+    assert!(stage_checked(&p, &hash("expected\r\n")).is_err());
+    assert_eq!(
+        git(&root, &["show", ":sub dir/demo 1.txt"], None)?,
+        "expected\n"
+    );
+    assert_eq!(
+        git(&root, &["ls-files", "-z"], None)?,
+        "sub dir/demo 1.txt\0"
+    );
+    let ignored = sub.join("secret.txt");
+    fs::write(&ignored, "private")?;
+    assert!(stage_checked(&ignored, &hash("private")).is_err());
     Ok(())
 }

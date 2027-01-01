@@ -12,6 +12,7 @@ pub(super) struct Demand {
     pub indexing: bool,
     pub indexed: bool,
     prefix: Option<String>,
+    started: std::time::Instant,
     cancel: Arc<AtomicBool>,
 }
 impl Drop for Demand {
@@ -20,6 +21,23 @@ impl Drop for Demand {
     }
 }
 impl Workspace {
+    // Reuse only complete inventories under a live recursive watcher. A
+    // filesystem notification or root change invalidates the entire cache.
+    pub(super) fn park_search(&mut self) {
+        let Some(d) = self.demand.take() else { return };
+        if cfg!(any(target_os = "macos", windows))
+            && !d.indexing
+            && !d.paths.is_empty()
+            && self.roots.iter().all(|r| self.watchers.contains_key(r))
+        {
+            self.inventories
+                .retain(|v| v.scope != d.scope && v.started.elapsed().as_secs() < 20);
+            if self.inventories.len() >= 3 {
+                self.inventories.remove(0);
+            }
+            self.inventories.push(d);
+        }
+    }
     pub(super) fn warm_file(&self, path: &Path, cx: &mut Context<Self>) {
         let Some(root) = self
             .roots
@@ -104,7 +122,15 @@ impl Workspace {
             .as_ref()
             .is_some_and(|d| d.scope != scope || (!index && d.indexing))
         {
-            self.demand = None;
+            self.park_search();
+        }
+        if self.demand.is_none()
+            && let Some(i) = self
+                .inventories
+                .iter()
+                .position(|v| v.scope == scope && v.started.elapsed().as_secs() < 20)
+        {
+            self.demand = Some(self.inventories.remove(i));
         }
         let mut roots = self
             .roots
@@ -131,6 +157,7 @@ impl Workspace {
                 indexing: false,
                 indexed: false,
                 prefix: None,
+                started: std::time::Instant::now(),
                 cancel: cancel.clone(),
             });
             cx.spawn_in(w, async move |this, cx| {

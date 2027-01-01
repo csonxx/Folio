@@ -76,7 +76,7 @@ impl Workspace {
     }
 
     pub(super) fn cancel_query(&mut self) {
-        self.demand = None;
+        self.park_search();
         self.cancel_results();
     }
     fn cancel_results(&mut self) {
@@ -90,15 +90,28 @@ impl Workspace {
     pub(super) fn filter(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.cancel_results();
         let seq = self.seq;
-        self.selected = 0;
-        self.scroll = UniformListScrollHandle::new();
         let mode = self.mode;
         let cancelled = self.cancelled.clone();
         let query = self.query.read(cx).value().to_string();
         let q = query.to_lowercase();
         self.snippet.clear();
         self.grouped.clear();
-        self.collapsed.clear();
+        let repeat = matches!(mode, Search | Files | Symbols | Refs)
+            && self
+                .last_query
+                .as_ref()
+                .is_some_and(|(m, q)| *m == mode && q == &query);
+        if repeat {
+            if self.anchor.is_none() {
+                self.anchor = self.hits.get(self.selected).cloned();
+            }
+        } else {
+            self.anchor = None;
+            self.scroll = UniformListScrollHandle::new();
+            self.collapsed.clear();
+        }
+        self.last_query = Some((mode, query.clone()));
+        self.selected = 0;
         self.hits.clear();
         self.busy = false;
         let roots = self.roots.clone();
@@ -132,7 +145,7 @@ impl Workspace {
             return;
         }
         if !need {
-            self.demand = None
+            self.park_search()
         }
         let paths = self
             .demand
@@ -143,18 +156,41 @@ impl Workspace {
         let limit = self.limit;
         let recent = self.recent.clone();
         let opened = self.tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
-        let mut buffers = HashMap::new();
+        let mut snapshots = Vec::new();
         if matches!(mode, Search | Refs | Symbols | Definition) {
             for t in self
                 .tabs
                 .iter()
                 .filter(|t| t.dirty && scope.as_ref().is_none_or(|p| t.path.starts_with(p)))
             {
-                if let Some(body) = t.snapshot(cx) {
-                    buffers.insert(t.path.clone(), body);
+                if matches!(mode, Search | Refs | Symbols)
+                    && !paths.iter().any(|ps| ps.binary_search(&t.path).is_ok())
+                    && !(mode == Search
+                        && self.roots.iter().any(|r| t.path.starts_with(r))
+                        && !t.path.exists())
+                {
+                    continue;
                 }
+                snapshots.push((
+                    t.path.clone(),
+                    t.editor.as_ref().map(|e| e.read(cx).text().clone()),
+                ));
             }
         }
+        // Cloning a rope shares immutable pages. Flatten only on the search worker,
+        // after debounce and cancellation, including for deferred recovery tabs.
+        let snapshot_buffers = move || {
+            snapshots
+                .into_iter()
+                .filter_map(|(path, rope)| {
+                    let text = match rope {
+                        Some(r) => r.to_string(),
+                        None => disk::recovered(&path).ok()??.body.replace("\r\n", "\n"),
+                    };
+                    Some((path, text))
+                })
+                .collect::<HashMap<_, _>>()
+        };
         match mode {
             Recent | Projects => {
                 self.hits = if mode == Recent {
@@ -289,6 +325,7 @@ impl Workspace {
                     }
                     let (send, receive) = async_channel::unbounded();
                     let task = cx.background_executor().spawn(async move {
+                        let buffers = snapshot_buffers();
                         let mut inputs = paths
                             .iter()
                             .flat_map(|ps| {
@@ -392,7 +429,14 @@ impl Workspace {
                             // the selected result when a slower worker finishes.
 
                             s.grouped = s.hits.clone();
+                            if !s.collapsed.is_empty() {
+                                let mut seen = HashSet::new();
+                                s.hits.retain(|h| {
+                                    !s.collapsed.contains(&h.path) || seen.insert(h.path.clone())
+                                });
+                            }
                         }
+                        s.restore_selection();
                         if let Err(e) = result {
                             s.error(e)
                         }
@@ -415,6 +459,7 @@ impl Workspace {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
+                            let buffers = snapshot_buffers();
                             let mut auto = true;
                             let mut hits = vec![];
                             let indices = || {
@@ -630,6 +675,7 @@ impl Workspace {
                                     )
                                 }
                                 s.hits = hits;
+                                s.restore_selection();
                                 s.snippet(cx);
                                 if auto
                                     && matches!(mode, Definition | Precise | Impl)
@@ -650,7 +696,23 @@ impl Workspace {
         }
         cx.notify()
     }
+    fn restore_selection(&mut self) {
+        if let Some(hit) = self.anchor.take() {
+            self.selected = self
+                .hits
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| h.path == hit.path)
+                .min_by_key(|(_, h)| (h.line.abs_diff(hit.line), h.col.abs_diff(hit.col)))
+                .map_or(0, |(i, _)| i);
+            if !self.hits.is_empty() {
+                self.scroll
+                    .scroll_to_item(self.selected, ScrollStrategy::Top);
+            }
+        }
+    }
     pub(super) fn choose(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.anchor = None;
         let Some(h) = self.hits.get(i).cloned() else {
             return;
         };
@@ -738,7 +800,14 @@ impl Workspace {
                             // the selected result when a slower worker finishes.
 
                             s.grouped = s.hits.clone();
+                            if !s.collapsed.is_empty() {
+                                let mut seen = HashSet::new();
+                                s.hits.retain(|h| {
+                                    !s.collapsed.contains(&h.path) || seen.insert(h.path.clone())
+                                });
+                            }
                         }
+                        s.restore_selection();
                         if let Err(e) = result {
                             s.error(e)
                         }
@@ -791,6 +860,11 @@ impl Workspace {
         }
     }
     pub(super) fn close(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs[i].saving {
+            self.info = self.t(Saving).into();
+            cx.notify();
+            return;
+        }
         if self.tabs[i].dirty {
             self.select(i, w, cx);
             if self.active == Some(i) {
@@ -832,6 +906,79 @@ impl Workspace {
         }
         self.persist(cx);
         cx.notify()
+    }
+    // Stage bytes and sync them off the foreground thread. Only publish for
+    // the original tab, with its original disk baseline still intact.
+    pub(super) fn save_async(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let t = &mut self.tabs[i];
+        if t.saving {
+            t.resave = true;
+            return;
+        }
+        if !t.dirty || t.conflict || t.large || disk::scratch(&t.path) {
+            return;
+        }
+        let editor = t.editor().clone();
+        let rope = editor.read(cx).text().clone();
+        let path = t.path.clone();
+        let expected = t.original.clone();
+        let endings = t.endings.clone();
+        t.saving = true;
+        cx.notify();
+        cx.spawn_in(w, async move |this, cx| {
+            let p = path.clone();
+            let baseline = expected.clone();
+            let prepared = cx
+                .background_executor()
+                .spawn(async move {
+                    let body = endings.encode(rope.to_string());
+                    disk::prepare_save(&p, &baseline, &body).map(|tmp| (tmp, body))
+                })
+                .await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                let Some(i) = s
+                    .tabs
+                    .iter()
+                    .position(|t| t.editor.as_ref() == Some(&editor))
+                else {
+                    return;
+                };
+                let t = &mut s.tabs[i];
+                t.saving = false;
+                let again = std::mem::take(&mut t.resave);
+                let result = prepared.and_then(|(tmp, body)| {
+                    anyhow::ensure!(
+                        t.path == path && !t.conflict && t.original == expected,
+                        "File changed"
+                    );
+                    disk::publish(&path, &expected, tmp)?;
+                    t.accept_saved(&body);
+                    t.refresh_dirty(cx);
+                    t.backup(cx)
+                });
+                match result {
+                    Ok(()) => {
+                        s.batch.retain(|e| e.path != path);
+                        if path == actions::prefs() {
+                            match actions::Preferences::read() {
+                                Ok(p) => s.prefs = p,
+                                Err(e) => s.error(e),
+                            }
+                        }
+                        s.rescan(&path);
+                        if again {
+                            s.save_async(i, w, cx);
+                        }
+                    }
+                    Err(e) => {
+                        t.conflict = !disk::unchanged(&path, &t.original);
+                        s.error(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
     pub(super) fn save_current(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = self.active {
@@ -1033,7 +1180,11 @@ impl Workspace {
             {
                 self.run_tool(None, true, w, cx)
             }
-            Save => self.save_current(w, cx),
+            Save => {
+                if let Some(i) = self.active {
+                    self.save_async(i, w, cx)
+                }
+            }
             FormatFile => self.run_tool(None, false, w, cx),
             CompleteWord => self.complete_word(w, cx),
             StageFile | UnstageFile => self.git_stage(m == StageFile, w, cx),

@@ -21,7 +21,9 @@ use std::{
 mod actions;
 mod commands;
 mod demand;
+mod endings;
 mod explorer;
+use endings::Endings;
 mod navigation;
 mod review;
 mod smoke;
@@ -96,10 +98,17 @@ struct Tab {
     original: String,
     clean_len: usize,
     stamp: Option<(i64, i64)>,
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
     dirty: bool,
     conflict: bool,
     large: bool,
-    crlf: bool,
+    endings: Endings,
+    edited: bool,
+    revision: u64,
+    backed: std::cell::Cell<Option<u64>>,
+    saving: bool,
+    resave: bool,
     _events: Option<Subscription>,
 }
 impl Tab {
@@ -117,12 +126,8 @@ impl Tab {
         }
     }
     fn body(&self, cx: &App) -> String {
-        let text = self.editor().read(cx).value().to_string();
-        if self.crlf {
-            text.replace("\r\n", "\n").replace('\n', "\r\n")
-        } else {
-            text
-        }
+        self.endings
+            .encode(self.editor().read(cx).value().to_string())
     }
     fn location(&self, cx: &App) -> Hit {
         if let Some(saved) = &self.saved {
@@ -151,9 +156,22 @@ impl Tab {
             .map(|d| d.body.replace("\r\n", "\n"))
     }
     fn refresh_dirty(&mut self, cx: &App) {
+        self.revision += 1;
         let was_dirty = self.dirty;
         self.dirty = self.editor().read(cx).text().len() != self.clean_len
             || disk::hash(&self.body(cx)) != self.original;
+        if self.dirty {
+            self.edited = true;
+        }
+        if self.conflict
+            && !self.large
+            && !self.path.is_symlink()
+            && let Ok((disk_text, false)) = disk::read(&self.path)
+            && disk_text.replace("\r\n", "\n") == self.editor().read(cx).value().as_ref()
+        {
+            self.accept_saved(&disk_text);
+            let _ = fs::remove_file(disk::draft(&self.path));
+        }
         if !self.dirty && was_dirty {
             let _ = fs::remove_file(disk::draft(&self.path));
         }
@@ -165,16 +183,29 @@ impl Tab {
         );
         let body = self.body(cx);
         disk::save(&self.path, &self.original, &body)?;
-        self.original = disk::hash(&body);
-        self.clean_len = self.editor().read(cx).text().len();
-        self.stamp = stamp(&self.path);
-        self.dirty = false;
+        self.accept_saved(&body);
         Ok(())
+    }
+    fn accept_saved(&mut self, body: &str) {
+        self.revision += 1;
+        self.original = disk::hash(body);
+        self.clean_len = body.len() - body.matches("\r\n").count();
+        self.endings = Endings::detect(body);
+        self.stamp = stamp(&self.path);
+        #[cfg(unix)]
+        {
+            self.identity = disk::identity(&self.path);
+        }
+        self.dirty = false;
+        self.conflict = false;
     }
     fn backup(&self, cx: &App) -> anyhow::Result<()> {
         if (self.dirty || (self.conflict && !self.large && self.stamp.is_none()))
             && self.saved.is_none()
         {
+            if self.backed.get() == Some(self.revision) && disk::draft(&self.path).is_file() {
+                return Ok(());
+            }
             disk::persist(
                 &disk::draft(&self.path),
                 &serde_json::to_vec(&Draft {
@@ -182,6 +213,7 @@ impl Tab {
                     body: self.body(cx),
                 })?,
             )?;
+            self.backed.set(Some(self.revision));
         }
         Ok(())
     }
@@ -227,6 +259,7 @@ pub struct Workspace {
     events: async_channel::Sender<PathBuf>,
     tabs: Vec<Tab>,
     active: Option<usize>,
+    primary: Option<PathBuf>,
     secondary: Option<PathBuf>,
     preview: Option<(String, Entity<EditorState>)>,
     back: Vec<Hit>,
@@ -242,8 +275,11 @@ pub struct Workspace {
     ref_target: Option<(String, PathBuf)>,
     scope: Option<PathBuf>,
     demand: Option<demand::Demand>,
+    inventories: Vec<demand::Demand>,
     functions_only: bool,
     hits: Vec<Hit>,
+    last_query: Option<(Msg, String)>,
+    anchor: Option<Hit>,
     selected: usize,
     scroll: UniformListScrollHandle,
     seq: u64,
@@ -337,17 +373,24 @@ impl Workspace {
         true
     }
     fn flush(&mut self, cx: &App) -> bool {
-        let persisted = self.persist(cx);
+        let mut errors = Vec::new();
         for t in &self.tabs {
             if let Err(e) = t.backup(cx) {
-                self.error(e);
-                return false;
+                errors.push(format!("{} · {e}", t.path.display()));
             }
         }
-        if !persisted {
-            self.error(self.t(Unsaved));
+        if !self.persist(cx) {
+            errors.push(self.t(Unsaved).into());
         }
-        persisted
+        if !errors.is_empty() {
+            self.error(errors.join(" · "));
+            return false;
+        }
+        if self.tabs.iter().any(|t| t.saving) {
+            self.info = self.t(Saving).into();
+            return false;
+        }
+        true
     }
     pub fn new(args: Vec<PathBuf>, smoke: bool, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let session: Session = fs::read(disk::session())
@@ -370,6 +413,7 @@ impl Workspace {
             watchers: HashMap::new(),
             tabs: vec![],
             active: None,
+            primary: None,
             secondary: None,
             preview: None,
             back: vec![],
@@ -385,8 +429,11 @@ impl Workspace {
             ref_target: None,
             scope: None,
             demand: None,
+            inventories: Vec::new(),
             functions_only: false,
             hits: vec![],
+            last_query: None,
+            anchor: None,
             selected: 0,
             seq: 0,
             page_seq: 0,
@@ -521,6 +568,9 @@ impl Workspace {
                             s.rebuild();
                             s.scroll_active();
                         }
+                        if !expansion || changed {
+                            s.inventories.clear();
+                        }
                         if (!expansion || changed)
                             && s.demand.as_ref().is_some_and(|d| {
                                 d.scope.as_ref().is_none_or(|dir| dir.starts_with(&root))
@@ -617,7 +667,9 @@ impl Workspace {
             weak.update(cx, |s, cx| s.flush(cx)).unwrap_or(true)
         });
         cx.on_app_quit(|s, cx| {
-            s.flush(cx);
+            if !s.flush(cx) {
+                eprintln!("Folio recovery: {}", s.info);
+            }
             async {}
         })
         .detach();
@@ -654,13 +706,17 @@ impl Workspace {
             }
         })
         .detach();
-        if std::env::args_os()
+        if crate::recovery_probe() {
+            smoke::recovery(w, cx);
+        } else if std::env::args_os()
             .nth(1)
             .is_some_and(|v| v == "--read-probe")
         {
             smoke::read_probe(w, cx);
         } else if smoke {
-            if std::env::var_os("FOLIO_EDIT_TEST").is_some() {
+            if std::env::var_os("FOLIO_AUDIT").is_some() {
+                smoke::audit(w, cx);
+            } else if std::env::var_os("FOLIO_EDIT_TEST").is_some() {
                 smoke::edit_test(w, cx);
             } else {
                 smoke::exercise(w, cx);
@@ -805,6 +861,8 @@ impl Workspace {
         self.projects.retain(|p| p != &root);
         self.projects.insert(0, root.clone());
         self.projects.truncate(30);
+        self.inventories.clear();
+        self.demand = None;
         self.roots.push(root.clone());
         let _ = self.events.try_send(root);
         self.rebuild();
@@ -831,6 +889,9 @@ impl Workspace {
         }
         if self.active != Some(i) && !matches!(self.mode, Search | Files | Symbols | Refs) {
             self.cancel_query();
+        }
+        if self.secondary.as_ref() != Some(&self.tabs[i].path) {
+            self.primary = Some(self.tabs[i].path.clone());
         }
         self.active = Some(i);
         self.touch(i, cx);
@@ -877,16 +938,13 @@ impl Workspace {
                 .as_ref()
                 .map(|d| d.original.clone())
                 .unwrap_or_else(|| current_hash.clone());
-            let crlf = draft
-                .as_ref()
-                .map_or(&content, |d| &d.body)
-                .contains("\r\n");
+            let endings = Endings::detect(draft.as_ref().map_or(&content, |d| &d.body));
             let dirty = draft.is_some();
             let conflict =
                 dirty && (original != current_hash || !p.is_file() || large || p.is_symlink());
             let large = large && !dirty;
             let value = draft.map(|d| d.body).unwrap_or(content);
-            let value = if crlf {
+            let value = if !matches!(endings, Endings::Lf) {
                 value.replace("\r\n", "\n")
             } else {
                 value
@@ -922,6 +980,9 @@ impl Workspace {
                 };
                 if matches!(event, InputEvent::Focus) {
                     if s.active != Some(i) {
+                        if s.secondary.as_ref() != Some(&s.tabs[i].path) {
+                            s.primary = Some(s.tabs[i].path.clone());
+                        }
                         s.active = Some(i);
                         s.follow_search_scope(w, cx);
                         s.follow_file();
@@ -944,13 +1005,51 @@ impl Workspace {
                     if s.pending.insert(p.clone()) {
                         cx.spawn(async move |this, cx| {
                             cx.background_executor()
-                                .timer(Duration::from_millis(500))
+                                .timer(Duration::from_millis(275))
+                                .await;
+                            let Ok(Some((editor, rev, baseline, endings, rope))) =
+                                this.update(cx, |s, cx| {
+                                    s.pending.remove(&p);
+                                    let t = s
+                                        .tabs
+                                        .iter()
+                                        .find(|t| t.path == p && t.dirty && t.editor.is_some())?;
+                                    Some((
+                                        t.editor().clone(),
+                                        t.revision,
+                                        t.original.clone(),
+                                        t.endings.clone(),
+                                        t.editor().read(cx).text().clone(),
+                                    ))
+                                })
+                            else {
+                                return;
+                            };
+                            let dst = disk::draft(&p);
+                            let target = dst.clone();
+                            let result = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let data = serde_json::to_vec(&Draft {
+                                        original: baseline,
+                                        body: endings.encode(rope.to_string()),
+                                    })?;
+                                    disk::prepare_profile(&target, &data)
+                                })
                                 .await;
                             let _ = this.update(cx, |s, cx| {
-                                s.pending.remove(&p);
-                                if let Some(t) = s.tabs.iter().find(|t| t.path == p) {
-                                    if let Err(e) = t.backup(cx) {
-                                        s.error(e);
+                                if let Some(t) = s.tabs.iter().find(|t| {
+                                    t.editor.as_ref() == Some(&editor)
+                                        && t.path == p
+                                        && t.dirty
+                                        && t.revision == rev
+                                }) {
+                                    match result.and_then(|f| Ok(f.persist(&dst)?)) {
+                                        Ok(_) => t.backed.set(Some(rev)),
+                                        Err(e) => {
+                                            s.error(e);
+                                            cx.notify();
+                                        }
                                     }
                                 }
                             });
@@ -965,13 +1064,20 @@ impl Workspace {
                 offset: 0,
                 saved: None,
                 stamp: stamp(&p),
+                #[cfg(unix)]
+                identity: disk::identity(&p),
                 path: p,
                 dirty,
                 conflict,
                 original,
                 clean_len,
                 large,
-                crlf,
+                endings,
+                edited: dirty,
+                revision: 0,
+                backed: Default::default(),
+                saving: false,
+                resave: false,
                 _events: Some(events),
             };
             if !large {
@@ -1013,6 +1119,55 @@ impl Workspace {
             }
             changed = true;
             tab.stamp = now;
+            #[cfg(unix)]
+            if let Some(id) = tab.identity
+                && now.is_none()
+                && !tab.dirty
+                && !tab.saving
+                && !tab.large
+                && !tab.edited
+            {
+                let old = tab.path.clone();
+                let hash = tab.original.clone();
+                cx.spawn_in(w, async move |this, cx| {
+                    let from = old.clone();
+                    let found = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let renamed = fs::read_dir(from.parent()?)
+                                .ok()?
+                                .flatten()
+                                .map(|e| e.path())
+                                .find(|p| {
+                                    disk::identity(p) == Some(id) && disk::unchanged(p, &hash)
+                                })?;
+                            Some(renamed)
+                        })
+                        .await;
+                    let Some(new) = found else { return };
+                    let _ = this.update_in(cx, |s, w, cx| {
+                        if !old.exists()
+                            && disk::identity(&new) == Some(id)
+                            && !disk::draft(&new).exists()
+                            && !s.tabs.iter().any(|t| t.path == new)
+                            && s.tabs.iter().any(|t| {
+                                t.path == old
+                                    && t.identity == Some(id)
+                                    && !t.dirty
+                                    && !t.edited
+                                    && disk::unchanged(&new, &t.original)
+                            })
+                        {
+                            s.relocated(&old, Some(new), w, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            #[cfg(unix)]
+            if now.is_some() {
+                tab.identity = disk::identity(&tab.path);
+            }
             if !tab.path.is_symlink()
                 && let Ok((text, large)) = disk::read(&tab.path)
             {
@@ -1023,18 +1178,27 @@ impl Workspace {
                     }
                     continue;
                 }
+                if tab.dirty
+                    && !large
+                    && text.replace("\r\n", "\n") == tab.editor().read(cx).value().as_ref()
+                {
+                    tab.accept_saved(&text);
+                    let _ = fs::remove_file(disk::draft(&tab.path));
+                    continue;
+                }
                 if !tab.dirty {
                     let _ = fs::remove_file(disk::draft(&tab.path));
                     tab.clean_len = text.replace("\r\n", "\n").len();
                     tab.offset = 0;
                     tab.original = disk::hash(&text);
                     tab.large = large;
-                    tab.crlf = text.contains("\r\n");
+                    tab.endings = Endings::detect(&text);
+                    tab.edited = false;
                     tab.conflict = false;
                     tab.editor().update(cx, |e, cx| {
                         let pos = e.cursor_position();
                         e.set_value(
-                            if tab.crlf {
+                            if !matches!(tab.endings, Endings::Lf) {
                                 text.replace("\r\n", "\n")
                             } else {
                                 text

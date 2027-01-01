@@ -5,7 +5,11 @@ use std::io::{Read, Write};
 
 const WIDTH: u16 = 96;
 const HEIGHT: u16 = 12;
+type CellRange = ((u16, u16), (u16, u16));
 pub(super) struct Shell {
+    selection: Option<CellRange>,
+    origin: std::rc::Rc<std::cell::Cell<Point<Pixels>>>,
+    pub dir: PathBuf,
     child: Box<dyn Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
     _pty: Box<dyn portable_pty::MasterPty + Send>,
@@ -38,7 +42,7 @@ impl Shell {
                 "/bin/sh".into()
             }
         }));
-        cmd.cwd(dir);
+        cmd.cwd(&dir);
         cmd.env("TERM", "xterm-256color");
         let mut reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
@@ -84,6 +88,9 @@ impl Shell {
             })
             .detach();
             Self {
+                selection: None,
+                origin: Default::default(),
+                dir,
                 child,
                 writer,
                 _pty: pair.master,
@@ -97,15 +104,56 @@ impl Shell {
             }
         }))
     }
+    fn cell_at(&self, p: Point<Pixels>) -> (u16, u16) {
+        let delta = p - self.origin.get();
+        let (rows, cols) = self.parser.screen().size();
+        let row = (f32::from(delta.y) / 16.).floor() as u16;
+        let col = (f32::from(delta.x) / 7.23).round() as u16;
+        (row.min(rows.get() - 1), col.min(cols.get()))
+    }
+    fn ordered(&self) -> Option<CellRange> {
+        self.selection.map(|(a, b)| (a.min(b), a.max(b)))
+    }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let bytes = match k.key.as_str() {
-            "v" if k.modifiers.platform || k.modifiers.control && k.modifiers.shift => cx
-                .read_from_clipboard()
-                .and_then(|c| c.text())
-                .unwrap_or_default()
-                .into_bytes(),
+            "c" if k.modifiers.platform || k.modifiers.control && k.modifiers.shift => {
+                if let Some((a, b)) = self.ordered().filter(|(a, b)| a != b) {
+                    let value = self.parser.screen().contents_between(a.0, a.1, b.0, b.1);
+                    cx.write_to_clipboard(ClipboardItem::new_string(value));
+                }
+                cx.stop_propagation();
+                w.prevent_default();
+                return;
+            }
+            "v" if k.modifiers.platform || k.modifiers.control && k.modifiers.shift => {
+                let value = cx
+                    .read_from_clipboard()
+                    .and_then(|c| c.text())
+                    .unwrap_or_default();
+                if self.parser.screen().bracketed_paste() {
+                    format!("\x1b[200~{}\x1b[201~", value.replace('\x1b', "")).into_bytes()
+                } else {
+                    value.into_bytes()
+                }
+            }
             _ if k.modifiers.platform => return,
+            "delete" => b"\x1b[3~".to_vec(),
+            "pageup" => b"\x1b[5~".to_vec(),
+            "pagedown" => b"\x1b[6~".to_vec(),
+            "tab" if k.modifiers.shift => b"\x1b[Z".to_vec(),
+            "up" | "down" | "right" | "left" if self.parser.screen().application_cursor() => {
+                vec![
+                    27,
+                    b'O',
+                    match k.key.as_str() {
+                        "up" => b'A',
+                        "down" => b'B',
+                        "right" => b'C',
+                        _ => b'D',
+                    },
+                ]
+            }
             "enter" => vec![13],
             "tab" => vec![9],
             "backspace" => vec![127],
@@ -120,6 +168,7 @@ impl Shell {
             key if k.modifiers.control && key.len() == 1 => vec![key.as_bytes()[0] & 31],
             _ => k.key_char.clone().unwrap_or_default().into_bytes(),
         };
+        self.selection = None;
         self.parser.screen_mut().set_scrollback(0);
         let _ = self.writer.write_all(&bytes);
         let _ = self.writer.flush();
@@ -144,7 +193,14 @@ fn ansi_color(color: vt100::Color) -> Option<Hsla> {
     };
     Some(rgb(rgb_value).into())
 }
-fn terminal_line(screen: &vt100::Screen, row: u16, width: u16, fg: Hsla, bg: Hsla) -> StyledText {
+fn terminal_line(
+    screen: &vt100::Screen,
+    row: u16,
+    width: u16,
+    fg: Hsla,
+    bg: Hsla,
+    selection: Option<CellRange>,
+) -> StyledText {
     let mut text = String::new();
     let mut highlights = vec![];
     let mut previous = HighlightStyle::default();
@@ -163,6 +219,10 @@ fn terminal_line(screen: &vt100::Screen, row: u16, width: u16, fg: Hsla, bg: Hsl
                 Some(background_color.unwrap_or(bg)),
                 Some(color.unwrap_or(fg)),
             )
+        }
+        if selection.is_some_and(|(a, b)| a <= (row, col) && (row, col) < b) {
+            background_color = Some(rgb(0x395b86).into());
+            color = Some(rgb(0xffffff).into());
         }
         let style = HighlightStyle {
             color,
@@ -209,6 +269,7 @@ impl Render for Shell {
         }
         let screen = self.parser.screen();
         let (r, c) = screen.cursor_position();
+        let origin = self.origin.clone();
         div()
             .flex()
             .flex_col()
@@ -217,9 +278,23 @@ impl Render for Shell {
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|s, _, w, cx| s.focus.focus(w, cx)),
+                cx.listener(|s, e: &MouseDownEvent, w, cx| {
+                    s.focus.focus(w, cx);
+                    let p = s.cell_at(e.position);
+                    s.selection = Some((p, p));
+                    cx.notify();
+                }),
             )
+            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                if e.dragging()
+                    && let Some((a, _)) = s.selection
+                {
+                    s.selection = Some((a, s.cell_at(e.position)));
+                    cx.notify();
+                }
+            }))
             .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
+                s.selection = None;
                 let dy: f32 = e.delta.pixel_delta(px(16.)).y.into();
                 let pos = s
                     .parser
@@ -240,6 +315,16 @@ impl Render for Shell {
             .line_height(px(16.))
             .pt(px(5.))
             .pl(px(12.))
+            .child(
+                canvas(
+                    move |bounds, _, _| origin.set(bounds.origin),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top(px(5.))
+                .left(px(12.))
+                .size(px(1.)),
+            )
             .children((0..height).map(|line| {
                 div().h(px(16.)).whitespace_nowrap().child(terminal_line(
                     screen,
@@ -247,6 +332,7 @@ impl Render for Shell {
                     width,
                     cx.theme().foreground,
                     cx.theme().background,
+                    self.ordered(),
                 ))
             }))
             .when(
