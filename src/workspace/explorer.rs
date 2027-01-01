@@ -377,6 +377,15 @@ impl Workspace {
             cx.notify();
             return;
         }
+        for tab in &self.tabs {
+            if tab.path.starts_with(from) && tab.editor.is_some() && !tab.large {
+                tab.track.checkpoint(
+                    &tab.path,
+                    if to.is_some() { Rename } else { Trash },
+                    &tab.body(cx),
+                );
+            }
+        }
         self.relocated(from, to, w, cx);
     }
     pub(super) fn relocated(
@@ -409,7 +418,25 @@ impl Workspace {
             .filter_map(|p| remap(p))
             .collect();
         self.expanded = self.expanded.iter().filter_map(|p| remap(p)).collect();
-        for history in [&mut self.back, &mut self.forward] {
+        for g in &mut self.groups {
+            g.tabs.retain_mut(|h| {
+                if let Some(p) = remap(&h.path) {
+                    h.path = p;
+                    true
+                } else {
+                    false
+                }
+            });
+            g.current = remap(&g.current).unwrap_or_default();
+            g.secondary = g.secondary.as_deref().and_then(remap);
+        }
+        self.groups.retain(|g| !g.tabs.is_empty());
+        for history in [
+            &mut self.back,
+            &mut self.forward,
+            &mut self.marks,
+            &mut self.edit_trail,
+        ] {
             history.retain_mut(|h| {
                 if let Some(path) = remap(&h.path) {
                     h.path = path;

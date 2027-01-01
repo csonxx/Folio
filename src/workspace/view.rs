@@ -8,6 +8,12 @@ fn picker(m: Msg) -> bool {
             | Symbols
             | Commands
             | Definition
+            | Marks
+            | JumpTrail
+            | EditTrail
+            | LoadSet
+            | SaveSet
+            | DeleteSet
             | CompleteWord
             | Recent
             | Projects
@@ -18,6 +24,11 @@ fn picker(m: Msg) -> bool {
 fn result_text(label: String, query: &str, mode: Msg, light: bool) -> StyledText {
     let color = if light { 0xb24212 } else { 0xffad75 };
     let mut highlights = vec![];
+    let query = if mode == Search {
+        commands::TextQuery::parse(query).term
+    } else {
+        query
+    };
     let needle = query
         .split(':')
         .next()
@@ -144,7 +155,7 @@ impl Workspace {
                 .unwrap_or_default()
         );
         row()
-            .id(glyph)
+            .id(("command-button", m as usize))
             .justify_center()
             .size(px(27.))
             .rounded(px(4.))
@@ -188,6 +199,29 @@ impl Workspace {
             .on_click(cx.listener(move |s, _, w, cx| {
                 let opt = &mut s.search_options;
                 match mode {
+                    OpenTabs | DirtyTabs => {
+                        let raw = s.query.read(cx).value().to_string();
+                        let q = commands::TextQuery::parse(&raw);
+                        let mut words = raw[..raw.len() - q.term.len()]
+                            .split_whitespace()
+                            .filter(|v| !matches!(*v, "scope:open" | "scope:dirty"))
+                            .collect::<Vec<_>>();
+                        if q.tabs != Some(mode == DirtyTabs) {
+                            words.insert(
+                                0,
+                                if mode == OpenTabs {
+                                    "scope:open"
+                                } else {
+                                    "scope:dirty"
+                                },
+                            );
+                        }
+                        words.push(q.term);
+                        s.query.update(cx, |e, cx| {
+                            e.set_value(words.join(" "), w, cx);
+                            e.focus(w, cx)
+                        });
+                    }
                     CaseSensitive => opt.sensitive = !opt.sensitive,
                     WholeWord => opt.whole = !opt.whole,
                     RegexMode => opt.regex = !opt.regex,
@@ -270,6 +304,11 @@ impl Workspace {
                             .child(self.button(NextMatch, "arrow-down", cx))
                             .child(self.button(History, "clock", cx))
                     })
+                    .when(matches!(mode, AllHistory | LocalHistory | External), |d| {
+                        d.child(self.button(LocalHistory, "file-diff", cx))
+                            .child(self.button(AllHistory, "clock", cx))
+                            .child(self.button(External, "refresh-cw", cx))
+                    })
                     .when(mode == Changes, |d| {
                         d.child(self.button(StageFile, "plus", cx))
                             .child(self.button(UnstageFile, "minus", cx))
@@ -345,6 +384,11 @@ impl Workspace {
             })
             .when(matches!(mode, Search | Files | Symbols | Refs), |d| {
                 let opt = self.search_options;
+                let tabs = if mode == Search {
+                    commands::TextQuery::parse(&self.query.read(cx).value()).tabs
+                } else {
+                    None
+                };
                 let label = if !opt.all {
                     self.scope.as_deref().map(base)
                 } else {
@@ -374,12 +418,28 @@ impl Workspace {
                             .child(self.search_toggle(WholeWord, "‘ab’".into(), opt.whole, cx))
                             .child(self.search_toggle(RegexMode, ".*".into(), opt.regex, cx))
                     })
-                    .child(self.search_toggle(
-                        AllProjects,
-                        format!("{label} ⇄"),
-                        !opt.all && self.scope.is_some(),
-                        cx,
-                    ))
+                    .when(tabs.is_none(), |d| {
+                        d.child(self.search_toggle(
+                            AllProjects,
+                            format!("{label} ⇄"),
+                            !opt.all && self.scope.is_some(),
+                            cx,
+                        ))
+                    })
+                    .when(mode == Search, |d| {
+                        d.child(self.search_toggle(
+                            OpenTabs,
+                            self.t(OpenTabs).into(),
+                            tabs == Some(false),
+                            cx,
+                        ))
+                        .child(self.search_toggle(
+                            DirtyTabs,
+                            self.t(DirtyTabs).into(),
+                            tabs == Some(true),
+                            cx,
+                        ))
+                    })
                     .child(div().flex_1())
                     .child(div().flex_shrink_0().text_size(px(11.)).child(format!(
                         "{}/{}{}",
@@ -429,7 +489,17 @@ impl Workspace {
                 } else {
                     Msg::Empty
                 };
-                d.child(div().p_3().text_color(dim).child(self.t(message)))
+                d.child(div().p_3().text_color(dim).child(self.t(message)).when(
+                    mode == Search && message == SearchHint,
+                    |d| {
+                        d.child(
+                            div()
+                                .mt_2()
+                                .text_size(px(11.))
+                                .child("ext:go path:api/ RunService"),
+                        )
+                    },
+                ))
             })
             .child(
                 uniform_list(
@@ -463,6 +533,9 @@ impl Workspace {
                                             | Branches
                                             | Settings
                                             | History
+                                            | LoadSet
+                                            | DeleteSet
+                                            | SaveSet
                                             | Actions
                                             | CompleteWord
                                     );
@@ -470,7 +543,9 @@ impl Workspace {
                                         h.detail.clone()
                                     } else {
                                         let rel = relative_path(&h.path, &s.roots);
-                                        if matches!(
+                                        if matches!(mode, LocalHistory | AllHistory | External) {
+                                            format!("{}  ·  {}", h.detail, rel)
+                                        } else if matches!(
                                             mode,
                                             Files | Review | Remove | Worktrees | Favorites
                                         ) {
@@ -502,12 +577,19 @@ impl Workspace {
                                     Some(
                                         d.h(px(if compact { 30. } else { 46. }))
                                             .when(!h.path.as_os_str().is_empty(), |d| {
-                                                let tooltip = format!(
-                                                    "{}:{}  {}",
-                                                    h.path.display(),
-                                                    h.line + 1,
-                                                    h.detail
-                                                );
+                                                let tooltip = if matches!(
+                                                    mode,
+                                                    LocalHistory | External | AllHistory
+                                                ) {
+                                                    format!("{}  {}", h.path.display(), h.detail)
+                                                } else {
+                                                    format!(
+                                                        "{}:{}  {}",
+                                                        h.path.display(),
+                                                        h.line + 1,
+                                                        h.detail
+                                                    )
+                                                };
                                                 d.tooltip(move |w, cx| {
                                                     Tooltip::new(tooltip.clone()).build(w, cx)
                                                 })
@@ -673,7 +755,11 @@ impl Workspace {
                 d.child(
                     div()
                         .p_3()
-                        .h(px(112.))
+                        .h(px(if self.peek && mode == Definition {
+                            247.
+                        } else {
+                            112.
+                        }))
                         .flex_shrink_0()
                         .border_t_1()
                         .border_color(cx.theme().border)
@@ -922,6 +1008,7 @@ impl Workspace {
                             })
                     })),
             )
+            .child(self.button(LocalHistory, "clock", cx))
             .child(self.button(PinTab, "bookmark", cx))
             .child(self.button(Outline, "list-tree", cx))
             .child(self.button(Diff, "file-diff", cx))
@@ -1065,9 +1152,36 @@ impl Render for Workspace {
                         .child(self.divider(cx))
                     })
                     .child(col().h_full().flex_1().overflow_hidden().when_else(
-                        main.is_some() || self.mode == Review,
+                        main.is_some() || self.preview.is_some() || self.mode == Review,
                         |d| {
                             d.when(self.mode != Review, |d| d.child(self.tabs(cx)))
+                                .when_some(self.version.as_ref(), |d, v| {
+                                    let editable = self.current().is_some_and(|t| {
+                                        t.path == v.path && !t.conflict && !t.large && !t.saving
+                                    });
+                                    d.child(
+                                        row()
+                                            .id("restore-tools")
+                                            .overflow_x_scroll()
+                                            .px_2()
+                                            .gap_1()
+                                            .h(px(34.))
+                                            .flex_shrink_0()
+                                            .child(self.text_action(OpenBefore, cx))
+                                            .when(v.new.is_some(), |r| {
+                                                r.child(self.text_action(OpenAfter, cx))
+                                            })
+                                            .when(
+                                                self.current()
+                                                    .is_some_and(|t| t.path == v.path && !t.large),
+                                                |r| r.child(self.text_action(CompareCurrent, cx)),
+                                            )
+                                            .when(editable, |r| {
+                                                r.child(self.text_action(RestoreVersion, cx))
+                                                    .child(self.text_action(RestoreBlock, cx))
+                                            }),
+                                    )
+                                })
                                 .when(!self.batch.is_empty() && self.mode != Review, |d| {
                                     d.child(
                                         row()
@@ -1109,7 +1223,9 @@ impl Render for Workspace {
                                                             .justify_between()
                                                             .child(title.clone())
                                                             .child(self.button(
-                                                                if self.mode == Review {
+                                                                if self.mode == Review
+                                                                    || self.version.is_some()
+                                                                {
                                                                     Explorer
                                                                 } else {
                                                                     Split

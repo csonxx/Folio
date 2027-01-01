@@ -34,6 +34,8 @@ try:
                 file.rename(moved)
             elif step=="recreate":
                 file.write_bytes(b"clean\n")
+            elif step=="revert":
+                file.write_bytes(b"clean\n")
             elif step=="conflict":
                 file.write_bytes(b"other\n")
             elif step=="delete":

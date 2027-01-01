@@ -7,9 +7,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TabGroup {
+    pub name: String,
+    pub tabs: Vec<Hit>,
+    pub current: PathBuf,
+    pub secondary: Option<PathBuf>,
+}
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
+    pub marks: Vec<Hit>,
+    pub back: Vec<Hit>,
+    pub forward: Vec<Hit>,
+    pub edits: Vec<Hit>,
+    pub groups: Vec<TabGroup>,
     pub text_all: bool,
     pub recent: Vec<PathBuf>,
     pub projects: Vec<PathBuf>,
@@ -665,5 +677,200 @@ fn exact_stage_honors_filters_and_ignored_files() -> Result<()> {
     let ignored = sub.join("secret.txt");
     fs::write(&ignored, "private")?;
     assert!(stage_checked(&ignored, &hash("private")).is_err());
+    Ok(())
+}
+
+pub fn file_location(input: &str) -> (&str, Option<(usize, usize)>) {
+    fn point(s: &str) -> Option<(&str, usize)> {
+        let (prefix, n) = s.rsplit_once(':')?;
+        Some((prefix, n.parse::<usize>().ok()?.checked_sub(1)?))
+    }
+    match point(input) {
+        Some((q, n)) => match point(q) {
+            Some((file, line)) => (file, Some((line, n))),
+            None => (q, Some((n, 0))),
+        },
+        None => (input, None),
+    }
+}
+pub fn import_text(path: &Path) -> Result<String> {
+    let mut bytes = Vec::new();
+    let file = fs::File::open(path)?;
+    ensure!(file.metadata()?.is_file(), "Not a file");
+    file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 4 * 1024 * 1024, "File exceeds 4 MiB");
+    let (encoding, n) = encoding_rs::Encoding::for_bom(&bytes).unwrap_or_else(|| {
+        (
+            if std::str::from_utf8(&bytes).is_ok() {
+                encoding_rs::UTF_8
+            } else {
+                encoding_rs::GBK
+            },
+            0,
+        )
+    });
+    let text = encoding
+        .decode_without_bom_handling_and_without_replacement(&bytes[n..])
+        .ok_or_else(|| anyhow::anyhow!("Invalid {}", encoding.name()))?;
+    ensure!(!text.contains('\0'), "Binary");
+    Ok(text.into_owned())
+}
+#[test]
+fn import_is_strict_and_source_is_untouched() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("a");
+    for bytes in [&[255, 254, 45, 78][..], &[254, 255, 78, 45], &[0xd6, 0xd0]] {
+        fs::write(&p, bytes).unwrap();
+        assert_eq!(import_text(&p).unwrap(), "中");
+        assert_eq!(fs::read(&p).unwrap(), bytes);
+    }
+    fs::write(&p, [255, 254, 1]).unwrap();
+    assert!(import_text(&p).is_err());
+    fs::write(&p, [0, 0, 0]).unwrap();
+    assert!(import_text(&p).is_err());
+    assert_eq!(file_location(r"C:\a.go:12:3"), (r"C:\a.go", Some((11, 2))));
+    assert_eq!(file_location("x:9"), ("x", Some((8, 0))));
+    assert_eq!(file_location("x:0"), ("x:0", None));
+}
+
+// Apply one Git-generated patch to the index. Keep file modes and other hunks intact.
+pub fn stage_hunk(path: &Path, expected: &str, line: usize) -> Result<String> {
+    use std::process::Command;
+    ensure!(
+        !path.is_symlink() && unchanged(path, expected),
+        "File changed"
+    );
+    let top = git(
+        path.parent().unwrap(),
+        &["rev-parse", "--show-toplevel"],
+        None,
+    )?;
+    let root = PathBuf::from(top.trim_end_matches(['\n', '\r'])).canonicalize()?;
+    let absolute = path.canonicalize()?;
+    let rel = absolute.strip_prefix(&root)?;
+    let diff = Command::new("git")
+        .current_dir(&root)
+        .args([
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--unified=3",
+            "--",
+        ])
+        .arg(rel)
+        .output()?;
+    ensure!(
+        diff.status.success(),
+        "{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let body = std::str::from_utf8(&diff.stdout)?;
+    ensure!(
+        body.starts_with("diff --git ") && !body.contains("\ndiff --git "),
+        "No tracked text change"
+    );
+    let mut blocks = body.split("\n@@ ");
+    let header = blocks.next().unwrap();
+    let (_, paths) = header
+        .split_once("\n--- ")
+        .ok_or_else(|| anyhow::anyhow!("No text hunk"))?;
+    ensure!(
+        !paths.starts_with("/dev/null") && !paths.contains("\n+++ /dev/null"),
+        "Use Stage file"
+    );
+    for block in blocks {
+        let at = block
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.strip_prefix('+'))
+            .ok_or_else(|| anyhow::anyhow!("Invalid hunk"))?;
+        let (start, len) = at.split_once(',').unwrap_or((at, "1"));
+        let start = start.parse::<usize>()?.saturating_sub(1);
+        if !(start..start + len.parse::<usize>()?.max(1)).contains(&line) {
+            continue;
+        }
+        let mut input = tempfile::tempfile()?;
+        writeln!(
+            input,
+            "--- {paths}\n@@ {}",
+            block.strip_suffix('\n').unwrap_or(block)
+        )?;
+        std::io::Seek::rewind(&mut input)?;
+        ensure!(unchanged(path, expected), "File changed");
+        let result = Command::new("git")
+            .current_dir(&root)
+            .args(["apply", "--cached", "--whitespace=nowarn", "-"])
+            .stdin(input)
+            .output()?;
+        ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return Ok(String::new());
+    }
+    anyhow::bail!("No hunk at cursor")
+}
+#[test]
+fn stage_only_selected_hunk() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    git(&root, &["init", "-q"], None)?;
+    git(&root, &["config", "core.autocrlf", "false"], None)?;
+    let path = root.join("two changes.txt");
+    let original = (0..30).map(|i| format!("line {i}\n")).collect::<String>();
+    fs::write(&path, &original)?;
+    git(&root, &["add"], Some(&path))?;
+    let one = original.replace("line 1\n", "中文\n");
+    let both = one.replace("line 27\n", "modified\n");
+    fs::write(&path, &both)?;
+    assert!(stage_hunk(&path, &hash(&original), 1).is_err());
+    assert!(stage_hunk(&path, &hash(&both), 15).is_err());
+    stage_hunk(&path, &hash(&both), 1)?;
+    assert_eq!(git(&root, &["show", ":two changes.txt"], None)?, one);
+    assert_eq!(fs::read_to_string(&path)?, both);
+    stage_hunk(&path, &hash(&both), 27)?;
+    assert_eq!(git(&root, &["show", ":two changes.txt"], None)?, both);
+    Ok(())
+}
+
+pub fn char_offset(path: &Path, line: usize, column: usize) -> Result<u64> {
+    use std::io::{Seek, SeekFrom};
+    let mut pos = offset(path, line, 0)?;
+    let mut f = fs::File::open(path)?;
+    f.seek(SeekFrom::Start(pos))?;
+    let mut chars = 0;
+    let mut buf = [0; 8192];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            return Ok(pos);
+        }
+        for &c in &buf[..n] {
+            if c == b'\n' || c == b'\r' {
+                return Ok(pos);
+            }
+            if c & 0xc0 != 0x80 {
+                if chars == column {
+                    return Ok(pos);
+                }
+                chars += 1;
+            }
+            pos += 1;
+        }
+    }
+}
+#[test]
+fn paged_unicode_column() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let p = tmp.path().join("column.txt");
+    fs::write(&p, "a\r\n中文a\n")?;
+    assert_eq!(char_offset(&p, 1, 2)?, 9);
+    assert_eq!(char_offset(&p, 1, 100)?, 10);
     Ok(())
 }

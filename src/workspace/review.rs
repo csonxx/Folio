@@ -40,10 +40,9 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let Ok(re) = self
-            .search_options
-            .pattern(&self.query.read(cx).value(), false)
-        else {
+        let query = self.query.read(cx).value();
+        let filter = commands::TextQuery::parse(&query);
+        let Ok(re) = self.search_options.pattern(filter.term, false) else {
             return;
         };
         let value = self.replacement.read(cx).value().to_string();
@@ -51,6 +50,12 @@ impl Workspace {
             .grouped
             .iter()
             .filter(|h| {
+                if let Some(dirty) = filter.tabs {
+                    return self
+                        .tabs
+                        .iter()
+                        .any(|t| t.path == h.path && (!dirty || t.dirty));
+                }
                 self.demand
                     .as_ref()
                     .is_some_and(|d| d.paths.iter().any(|v| v.binary_search(&h.path).is_ok()))
@@ -187,6 +192,13 @@ impl Workspace {
         self.batch.clear();
         for (e, mut edit) in targets.into_iter().zip(edits) {
             let before = e.read(cx).value().to_string();
+            if let Some(t) = self
+                .tabs
+                .iter()
+                .find(|t| t.editor.as_ref() == Some(&e) && t.dirty)
+            {
+                t.track.checkpoint(&t.path, ApplyEdits, &t.body(cx));
+            }
             edit.before = disk::hash(&edit.after);
             let replacement = std::mem::replace(&mut edit.after, before);
             self.batch.push(edit);
@@ -292,6 +304,8 @@ impl Workspace {
                 match result {
                     Ok(bodies) => {
                         for (i, body) in indices.into_iter().zip(bodies) {
+                            let tab = &mut s.tabs[i];
+                            tab.track.change(&tab.path, SaveBatch, Some(&body));
                             s.tabs[i].accept_saved(&body);
                             s.rescan(&s.tabs[i].path);
                         }
@@ -310,7 +324,10 @@ impl Workspace {
     }
     pub(super) fn snippet(&mut self, cx: &mut Context<Self>) {
         self.snippet.clear();
-        if !matches!(self.mode, Symbols | Definition | Files) {
+        if !matches!(
+            self.mode,
+            Symbols | Definition | Files | Marks | JumpTrail | EditTrail
+        ) {
             return;
         }
         let Some(hit) = self.hits.get(self.selected).cloned() else {
@@ -318,6 +335,7 @@ impl Workspace {
         };
         let seq = self.seq;
         let selected = self.selected;
+        let peek = self.peek && self.mode == Definition;
         let body = self
             .tabs
             .iter()
@@ -348,7 +366,7 @@ impl Workspace {
                     body.lines()
                         .enumerate()
                         .skip(hit.line.saturating_sub(2))
-                        .take(5)
+                        .take(if peek { 13 } else { 5 })
                         .map(|(i, line)| {
                             format!(
                                 "{} {:>5}   {}",

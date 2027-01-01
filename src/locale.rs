@@ -22,6 +22,35 @@ macro_rules! messages {
     }
 }
 messages! {
+OpenTabs=>["Open tabs","已打开","已開啟","แท็บที่เปิด","Открытые вкладки","Pestañas abiertas","Onglets ouverts","Offene Tabs"];
+DirtyTabs=>["Unsaved tabs","未保存","未儲存","ยังไม่ได้บันทึก","Несохранённые","Sin guardar","Non enregistrés","Ungespeichert"];
+SortLines=>["Sort selected lines","所选行排序","排序所選行","เรียงบรรทัดที่เลือก","Сортировать строки","Ordenar líneas seleccionadas","Trier les lignes sélectionnées","Markierte Zeilen sortieren"];
+UniqueLines=>["Remove duplicate selected lines","所选行去重","移除重複行","ลบบรรทัดซ้ำ","Убрать дубликаты строк","Eliminar líneas duplicadas","Supprimer les doublons","Doppelte Zeilen entfernen"];
+TrimLines=>["Trim trailing whitespace","清理行尾空白","清理行尾空白","ลบช่องว่างท้ายบรรทัด","Убрать пробелы в конце строк","Quitar espacios finales","Supprimer les espaces en fin de ligne","Leerzeichen am Zeilenende entfernen"];
+Uppercase=>["Uppercase selection","选区转大写","轉為大寫","เปลี่ยนเป็นตัวพิมพ์ใหญ่","В верхний регистр","Convertir en mayúsculas","Passer en majuscules","In Großbuchstaben umwandeln"];
+Lowercase=>["Lowercase selection","选区转小写","轉為小寫","เปลี่ยนเป็นตัวพิมพ์เล็ก","В нижний регистр","Convertir en minúsculas","Passer en minuscules","In Kleinbuchstaben umwandeln"];
+SelectText=>["Select text first","请先选中文本","請先選取文字","เลือกข้อความก่อน","Сначала выделите текст","Selecciona texto primero","Sélectionnez du texte","Zuerst Text auswählen"];
+StageHunk=>["Stage hunk at cursor","暂存光标处的改动块","暫存游標處的變更區塊","สเตจส่วนที่เคอร์เซอร์","Индексировать блок под курсором","Preparar bloque bajo el cursor","Indexer le bloc sous le curseur","Block am Cursor bereitstellen"];
+CompareCurrent=>["Compare with editor","与编辑区对比","與編輯區比較","เทียบกับตัวแก้ไข","Сравнить с редактором","Comparar con el editor","Comparer avec l’éditeur","Mit Editor vergleichen"];
+ClearHistory=>["Clear all local file history","清空所有本地文件历史","清空所有本機檔案歷史","ล้างประวัติไฟล์ทั้งหมดในเครื่อง","Удалить всю локальную историю файлов","Borrar todo el historial local de archivos","Effacer tout l’historique local des fichiers","Gesamten lokalen Dateiverlauf löschen"];
+ToggleMark=>["Toggle bookmark","切换书签","切換書籤","สลับบุ๊กมาร์ก","Переключить закладку","Alternar marcador","Basculer le signet","Lesezeichen umschalten"];
+Marks=>["Bookmarks","书签","書籤","บุ๊กมาร์ก","Закладки","Marcadores","Signets","Lesezeichen"];
+EditTrail=>["Edit locations","编辑记录","編輯記錄","ตำแหน่งที่แก้ไข","Места правок","Ubicaciones editadas","Emplacements modifiés","Bearbeitungsorte"];
+JumpTrail=>["Jump history","跳转记录","跳轉記錄","ประวัติการข้าม","История переходов","Historial de navegación","Historique de navigation","Sprungverlauf"];
+Peek=>["Peek definition","预览定义","預覽定義","ดูตัวอย่างนิยาม","Просмотр определения","Vista previa de definición","Aperçu de la définition","Definition einsehen"];
+SaveSet=>["Save tab group as…","标签组另存为…","分頁群組另存為…","บันทึกกลุ่มแท็บเป็น…","Сохранить группу вкладок…","Guardar grupo de pestañas…","Enregistrer le groupe d’onglets…","Tabgruppe speichern…"];
+LoadSet=>["Open tab group","打开标签组","開啟分頁群組","เปิดกลุ่มแท็บ","Открыть группу вкладок","Abrir grupo de pestañas","Ouvrir un groupe d’onglets","Tabgruppe öffnen"];
+DeleteSet=>["Forget tab group","移除标签组","移除分頁群組","ลืมกลุ่มแท็บ","Забыть группу вкладок","Olvidar grupo de pestañas","Oublier le groupe d’onglets","Tabgruppe entfernen"];
+ImportText=>["Import UTF-16 or GBK copy","导入 UTF-16 或 GBK 副本","匯入 UTF-16 或 GBK 副本","นำเข้าสำเนา UTF-16 หรือ GBK","Импорт копии UTF-16 или GBK","Importar copia UTF-16 o GBK","Importer une copie UTF-16 ou GBK","UTF-16- oder GBK-Kopie importieren"];
+LocalHistory=>["File history","文件历史","檔案歷史","ประวัติไฟล์","История файла","Historial del archivo","Historique du fichier","Dateiverlauf"];
+AllHistory=>["Local history","本地历史","本機歷史","ประวัติในเครื่อง","Локальная история","Historial local","Historique local","Lokaler Verlauf"];
+External=>["External changes","外部变更","外部變更","การเปลี่ยนแปลงภายนอก","Внешние изменения","Cambios externos","Modifications externes","Externe Änderungen"];
+RemovedFile=>["Removed or moved","删除或移走","刪除或移動","ลบหรือย้าย","Удалён или перемещён","Eliminado o movido","Supprimé ou déplacé","Entfernt oder verschoben"];
+OpenBefore=>["Open before as copy","另开旧版副本","另開舊版副本","เปิดสำเนาก่อนแก้","Открыть копию до","Abrir copia anterior","Copie avant","Vorherige Kopie"];
+OpenAfter=>["Open after as copy","另开新版副本","另開新版副本","เปิดสำเนาหลังแก้","Открыть копию после","Abrir copia posterior","Copie après","Spätere Kopie"];
+RestoreVersion=>["Restore to editor","恢复到编辑区","還原至編輯區","คืนค่าในตัวแก้ไข","Вернуть в редактор","Restaurar en editor","Restaurer dans l’éditeur","Im Editor wiederherstellen"];
+RestoreBlock=>["Restore block at cursor","恢复光标处改动","還原游標處變更","คืนค่าบล็อกที่เคอร์เซอร์","Вернуть блок под курсором","Restaurar bloque actual","Restaurer le bloc actif","Block am Cursor wiederherstellen"];
+
 Saving=>["Saving…","正在保存…","正在儲存…","กำลังบันทึก…","Сохранение…","Guardando…","Enregistrement…","Speichern…"];
 DockSearch=>["Dock or expand search","停靠或展开搜索","停靠或展開搜尋","ยึดหรือขยายการค้นหา","Закрепить или раскрыть поиск","Acoplar o ampliar búsqueda","Ancrer ou agrandir la recherche","Suche andocken oder vergrößern"];
 CompareDisk=>["Compare with disk","比较磁盘版本","比較磁碟版本","เทียบกับดิสก์","Сравнить с диском","Comparar con disco","Comparer au disque","Mit Datei vergleichen"];

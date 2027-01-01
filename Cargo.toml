@@ -9,6 +9,9 @@ desktop = ["dep:trash", "dep:gpui", "dep:gpui-kit","dep:notify","dep:async-chann
 
 [dependencies]
 similar = "2.7"
+globset = "0.4"
+flate2 = "1.2"
+encoding_rs = "0.8"
 lsp-types={version="0.97",optional=true}
 portable-pty={version="0.9",optional=true}
 vt100={version="0.18",optional=true}

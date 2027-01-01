@@ -169,22 +169,12 @@ impl Workspace {
         })
         .detach()
     }
-    pub(super) fn seek_line(
-        &mut self,
-        i: usize,
-        line: usize,
-        col: usize,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.load_page(i, None, line, col, w, cx);
-    }
     pub(super) fn load_page(
         &mut self,
         i: usize,
         at: Option<u64>,
         line: usize,
-        col: usize,
+        col: (usize, Option<usize>),
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -199,7 +189,10 @@ impl Workspace {
                 .spawn(async move {
                     let target = match at {
                         Some(a) => a,
-                        None => disk::offset(&p, line, col)?,
+                        None => match col.1 {
+                            Some(chars) => disk::char_offset(&p, line, chars)?,
+                            None => disk::offset(&p, line, col.0)?,
+                        },
                     };
                     let (start, body) = disk::page(
                         &p,
@@ -245,6 +238,9 @@ impl Workspace {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Preferences {
+    pub history_days: u32,
+    pub history_mib: u32,
+    pub history_exclude: Vec<String>,
     pub wrap: bool,
     pub indent_guides: bool,
     pub line_numbers: bool,
@@ -256,6 +252,9 @@ pub(super) struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            history_days: 14,
+            history_mib: 64,
+            history_exclude: vec![],
             wrap: false,
             indent_guides: true,
             line_numbers: true,
@@ -403,6 +402,9 @@ impl Workspace {
                             s.error("Empty formatter output")
                         } else {
                             if *current != out {
+                                if let Some(t) = s.current() {
+                                    t.track.checkpoint(&t.path, FormatFile, &t.body(cx));
+                                }
                                 editor.update(cx, |e, cx| {
                                     let pos = e.cursor_position();
                                     e.replace_ranges([(0..current.len(), out)], w, cx);
@@ -476,7 +478,7 @@ impl Workspace {
         self.focus.focus(w, cx);
         cx.notify()
     }
-    pub(super) fn git_stage(&mut self, stage: bool, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn git_stage(&mut self, action: Msg, w: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.current() else { return };
         if t.dirty || t.conflict || t.large {
             self.error(self.t(Unsaved));
@@ -484,11 +486,15 @@ impl Workspace {
         }
         let path = t.path.clone();
         let expected = t.original.clone();
+        let line = t.location(cx).line;
         cx.spawn_in(w, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    if stage {
+                    if action == StageHunk {
+                        return disk::stage_hunk(&path, &expected, line);
+                    }
+                    if action == StageFile {
                         return disk::stage_checked(&path, &expected);
                     }
                     let root = path.parent().unwrap();

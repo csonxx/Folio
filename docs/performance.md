@@ -95,3 +95,30 @@ FOLIO_TEXT_SAMPLE="$MODULE" cargo test --locked --release match_line_oracle -- -
 ```
 
 On macOS and Windows, up to three completed inventories under recursive watchers are reusable for twenty seconds. Workspace change notifications invalidate them. The reading probe repeats the final global symbol and file query to show reuse separately from initial enumeration.
+
+## Local history and tab scopes, 2027-01-02
+
+One macOS arm64 packaged run with a fresh profile used 90,924 eligible files in a multi-repository workspace. Other checks were active during parts of this run. The final column measures time until the workspace model finished the query. Sampling includes polling overhead and excludes actual display latency.
+
+| Operation in probe order | First result | Completion |
+| --- | ---: | ---: |
+| Local definition before inventory | 46 ms | 46 ms |
+| References in checkout | 111 ms | 137 ms |
+| Global references | 601 ms | 680 ms |
+| Files after the global walk | 37 ms | 37 ms |
+| Text in the active module | 66 ms | 66 ms |
+| Global text, 47 matching lines | 53 ms | 4.86 s |
+| Global symbols, index building | 27 ms | 2.83 s |
+| Same symbol query, warm | 30 ms | 30 ms |
+
+Sampled RSS peaked at 154 MiB and ended at 127 MiB after 30 seconds idle. The first definition changed the active file. The subsequent checkout had 8,294 files and the active module had 1,697. A separate sample of 250 local Go package function calls returned a unique correct file, line and byte column in all 250 cases. That sample excludes ambiguous dynamic dispatch. Three case-sensitive queries matched the independent line and byte-column scan on all 884 matching lines.
+
+The external writer in the editing probe created, overwrote, atomically replaced, renamed, recreated and deleted files in an isolated project. While a draft was dirty, the writer changed the disk copy, restored its original content, changed it again and removed it. The probe verified history contents on both sides of the revert, compared the earlier version with the live draft and checked that saving a conflict did not recreate the deleted file. A nested file entered search results after 141 ms and left after 173 ms.
+
+| Plain text fixture | Edit dispatch p95 | Save dispatch p95 | Observed save completion median | Slowest observed save |
+| --- | ---: | ---: | ---: | ---: |
+| 4 KiB | 0.124 ms | 1.24 ms | 17.08 ms | 26.79 ms |
+| 256 KiB | 0.138 ms | 6.12 ms | 11.42 ms | 30.58 ms |
+| 1 MiB | 0.122 ms | 3.79 ms | 7.55 ms | 18.00 ms |
+
+Each fixture used 30 insertions and 10 saves. Completion includes polling until the saving flag clears and checking the clean buffer. The probe also verified the resulting file length. The sample is too small to infer a size trend. It excludes key-to-pixel time, power failure, and the background history queue finishing compression. The local Rust 1.98 build used scoped compiler feature flags for GPUI and its macros. Xcode strip and ad hoc signature verification succeeded.

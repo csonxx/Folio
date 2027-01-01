@@ -71,6 +71,37 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
             s.tree_action(Unstar, &service, w, cx);
             assert!(s.tree.favorites.is_empty());
             s.tree.outline_open = true;
+            s.action(ToggleMark, w, cx);
+            s.action(Marks, w, cx);
+            assert_eq!(s.hits.len(), 1);
+            s.choose(0, w, cx);
+            s.action(SaveSet, w, cx);
+            s.query.update(cx, |e, cx| e.set_value("task alpha", w, cx));
+            s.filter(w, cx);
+            s.choose(0, w, cx);
+            let saved: Session =
+                serde_json::from_slice(&fs::read(disk::session()).unwrap()).unwrap();
+            assert_eq!(saved.groups[0].name, "task alpha");
+            assert_eq!(saved.marks.len(), 1);
+            s.action(LoadSet, w, cx);
+            s.choose(0, w, cx);
+            s.action(Peek, w, cx);
+        })
+        .unwrap();
+        for _ in 0..100 {
+            cx.background_executor()
+                .timer(Duration::from_millis(40))
+                .await;
+            if this
+                .update(cx, |s, _| !s.busy && !s.snippet.is_empty())
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+        this.update_in(cx, |s, w, cx| {
+            assert_eq!(base(&s.current().unwrap().path), "main.go");
+            assert!(s.snippet.contains("func Hello"), "{}", s.snippet);
             s.action(Definition, w, cx);
         })
         .unwrap();
@@ -171,17 +202,20 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
         }
         for (mode, query, line) in [
             (Files, "added.go:2", 1),
-            (Search, "func Added", 1),
+            (Search, "ext:go func Added", 1),
             (Symbols, "Add", 1),
+            (Files, "added.go:2:4", 1),
         ] {
             this.update_in(cx, |s, w, cx| {
-                assert!(
-                    Index::open(&s.roots[0])
-                        .unwrap()
-                        .find("Added", true)
-                        .unwrap()
-                        .is_empty()
-                );
+                if query != "added.go:2:4" {
+                    assert!(
+                        Index::open(&s.roots[0])
+                            .unwrap()
+                            .find("Added", true)
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
                 if mode == Files {
                     s.action(mode, w, cx);
                 } else {
@@ -209,10 +243,16 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
                     break;
                 }
             }
-            this.update(cx, |s, _| {
+            this.update_in(cx, |s, w, cx| {
                 assert_eq!(s.hits.len(), 1, "{mode:?}: {:?}", s.hits);
                 assert_eq!(base(&s.hits[0].path), "added.go");
                 assert_eq!(s.hits[0].line, line);
+                if query == "added.go:2:4" {
+                    s.choose(0, w, cx);
+                    let hit = s.current().unwrap().location(cx);
+                    assert_eq!((hit.line, hit.col), (1, 3));
+                    s.open_position(Hit::file(hit.path), true, Some(0), w, cx);
+                }
             })
             .unwrap();
         }
@@ -231,8 +271,9 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
             .await;
         this.update_in(cx, |s, w, cx| {
             s.action(Search, w, cx);
-            s.query
-                .update(cx, |e, cx| e.set_value("UnsavedNeedle", w, cx));
+            s.query.update(cx, |e, cx| {
+                e.set_value("scope:dirty ext:go UnsavedNeedle", w, cx)
+            });
             s.replacement
                 .update(cx, |e, cx| e.set_value("Reviewed", w, cx));
             s.filter(w, cx);
@@ -251,6 +292,8 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
         }
         this.update_in(cx, |s, w, cx| {
             assert_eq!(s.hits.len(), 1, "{}", s.info);
+            assert!(s.demand.is_none());
+            assert!(!s.edit_trail.is_empty());
             s.action(Review, w, cx)
         })
         .unwrap();
@@ -485,6 +528,28 @@ pub(super) fn edit_test(w: &mut Window, cx: &mut Context<Workspace>) {
         println!("external atomic");
         wait_for!("atomic replacement", |s, cx| s.current().unwrap().body(cx)
             == "delta\r\n");
+        this.update_in(cx, |s, w, cx| s.action(LocalHistory, w, cx))
+            .unwrap();
+        wait_for!("file timeline", |s, _| !s.busy && s.hits.len() >= 3);
+        this.update_in(cx, |s, w, cx| {
+            assert!(s.hits.iter().all(|h| h.path == file));
+            s.choose(0, w, cx);
+        })
+        .unwrap();
+        wait_for!("history diff", |s, _| s.version.is_some());
+        this.update_in(cx, |s, w, cx| {
+            let v = s.version.as_ref().unwrap();
+            assert_eq!(v.old, "bravo\r\n");
+            assert_eq!(v.new.as_deref(), Some("delta\r\n"));
+            s.action(OpenBefore, w, cx);
+            let t = s.current().unwrap();
+            assert!(disk::scratch(&t.path) && t.dirty);
+            assert_eq!(t.body(cx), "bravo\r\n");
+            assert_eq!(fs::read_to_string(&file).unwrap(), "delta\r\n");
+            s.discard(s.active.unwrap(), true, w, cx);
+            s.open(Hit::file(file.clone()), false, w, cx);
+        })
+        .unwrap();
         println!("external rename");
         wait_for!("renamed", |s, _| (if cfg!(unix) {
             base(&s.current().unwrap().path) == "renamed.txt" && !s.current().unwrap().conflict
@@ -525,6 +590,35 @@ pub(super) fn edit_test(w: &mut Window, cx: &mut Context<Workspace>) {
         .unwrap();
         wait_for!("backup", |_, _| disk::draft(&file).is_file());
         println!("external conflict");
+        wait_for!("initial conflict", |s, _| s.current().unwrap().conflict);
+        println!("external revert");
+        wait_for!("external revert", |s, cx| !s.current().unwrap().conflict
+            && s.current().unwrap().dirty
+            && s.current().unwrap().body(cx) == "unique_draft\n");
+        this.update_in(cx, |s, w, cx| s.action(External, w, cx))
+            .unwrap();
+        wait_for!("external history after revert", |s, _| !s.busy
+            && s.hits.iter().any(|h| h.path == file));
+        this.update_in(cx, |s, w, cx| {
+            let i = s.hits.iter().position(|h| h.path == file).unwrap();
+            s.choose(i, w, cx);
+        })
+        .unwrap();
+        wait_for!("reverted version", |s, _| s.version.is_some());
+        this.update_in(cx, |s, w, cx| {
+            let v = s.version.as_ref().unwrap();
+            assert_eq!(v.old, "other\n");
+            assert_eq!(v.new.as_deref(), Some("clean\n"));
+            s.action(CompareCurrent, w, cx);
+        })
+        .unwrap();
+        wait_for!("compare with draft", |s, cx| s
+            .preview
+            .as_ref()
+            .is_some_and(|(_, e)| e.read(cx).value().contains("unique_draft")));
+        this.update_in(cx, |s, w, cx| s.action(Explorer, w, cx))
+            .unwrap();
+        println!("external conflict");
         wait_for!("conflict", |s, _| s.current().unwrap().conflict);
         this.update_in(cx, |s, w, cx| {
             for _ in 0..3 {
@@ -549,6 +643,26 @@ pub(super) fn edit_test(w: &mut Window, cx: &mut Context<Workspace>) {
             && !s.rows.iter().any(|r| r.path == file));
         this.update_in(cx, |s, w, cx| {
             s.action(Save, w, cx);
+            assert!(!file.exists());
+            s.action(External, w, cx);
+        })
+        .unwrap();
+        wait_for!("deleted file history", |s, _| !s.busy
+            && s.hits
+                .iter()
+                .any(|h| h.path == file && h.label.contains(s.t(RemovedFile))));
+        this.update_in(cx, |s, w, cx| {
+            let i = s
+                .hits
+                .iter()
+                .position(|h| h.path == file && h.label.contains(s.t(RemovedFile)))
+                .unwrap();
+            s.choose(i, w, cx);
+        })
+        .unwrap();
+        wait_for!("deleted preview", |s, _| s.version.is_some());
+        this.update_in(cx, |s, w, cx| {
+            assert_eq!(s.version.as_ref().unwrap().old, "other\n");
             assert!(!file.exists());
             assert!(s.flush(cx));
             let i = s.active.take().unwrap();

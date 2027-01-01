@@ -67,10 +67,25 @@ fn main() -> anyhow::Result<()> {
 #[cfg(feature = "desktop")]
 fn desktop(args: Vec<std::ffi::OsString>, smoke: bool) -> anyhow::Result<()> {
     let _profile = disk::lock_profile()?;
-    let paths = args
-        .iter()
-        .filter_map(|p| std::path::Path::new(p).canonicalize().ok())
-        .collect::<Vec<_>>();
+    let mut paths = Vec::new();
+    let mut location = None;
+    for arg in args {
+        if let Ok(p) = std::path::Path::new(&arg).canonicalize() {
+            if p.is_file() {
+                location = None;
+            }
+            paths.push(p);
+        } else if let Some(raw) = arg.to_str() {
+            let (file, at) = disk::file_location(raw);
+            if at.is_some()
+                && let Ok(p) = std::path::Path::new(file).canonicalize()
+                && p.is_file()
+            {
+                location = at;
+                paths.push(p);
+            }
+        }
+    }
     let hidden = smoke
         && (std::env::var_os("FOLIO_SOAK_SECONDS").is_some()
             || std::env::var_os("FOLIO_AUDIT").is_some())
@@ -115,7 +130,7 @@ fn desktop(args: Vec<std::ffi::OsString>, smoke: bool) -> anyhow::Result<()> {
                     if std::env::var_os("FOLIO_METRICS").is_some() {
                         w.on_next_frame(|_, _| eprintln!("folio.frame"));
                     }
-                    cx.new(|cx| workspace::Workspace::new(paths, smoke, w, cx))
+                    cx.new(|cx| workspace::Workspace::new(paths, location, smoke, w, cx))
                 },
             )
             .detach_and_log_err(cx);

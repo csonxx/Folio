@@ -21,6 +21,7 @@ use std::{
 mod actions;
 mod commands;
 mod demand;
+mod editing;
 mod endings;
 mod explorer;
 use endings::Endings;
@@ -28,8 +29,21 @@ mod navigation;
 mod review;
 mod smoke;
 mod terminal;
+mod timeline;
 mod view;
 const SHORTCUTS: &[(Msg, &str)] = &[
+    (ToggleMark, "⇧B"),
+    (Marks, "⇧J"),
+    (EditTrail, ""),
+    (JumpTrail, ""),
+    (Peek, ""),
+    (SaveSet, ""),
+    (LoadSet, ""),
+    (DeleteSet, ""),
+    (ImportText, ""),
+    (LocalHistory, ""),
+    (AllHistory, ""),
+    (External, ""),
     (CompareDisk, ""),
     (SaveBatch, ""),
     (UndoBatch, ""),
@@ -41,8 +55,15 @@ const SHORTCUTS: &[(Msg, &str)] = &[
     (PinTab, ""),
     (History, ""),
     (FormatFile, ""),
+    (SortLines, ""),
+    (UniqueLines, ""),
+    (TrimLines, ""),
+    (Uppercase, ""),
+    (Lowercase, ""),
     (CompleteWord, ""),
     (StageFile, ""),
+    (StageHunk, ""),
+    (ClearHistory, ""),
     (UnstageFile, ""),
     (StagedDiff, ""),
     (NewShell, ""),
@@ -91,6 +112,7 @@ const SHORTCUTS: &[(Msg, &str)] = &[
 
 #[derive(Default)]
 struct Tab {
+    track: timeline::Track,
     path: PathBuf,
     editor: Option<Entity<EditorState>>,
     offset: u64,
@@ -183,6 +205,7 @@ impl Tab {
         );
         let body = self.body(cx);
         disk::save(&self.path, &self.original, &body)?;
+        self.track.change(&self.path, Save, Some(&body));
         self.accept_saved(&body);
         Ok(())
     }
@@ -235,6 +258,8 @@ struct Snapshot {
     changes: Vec<Hit>,
 }
 pub struct Workspace {
+    journal: timeline::Journal,
+    version: Option<timeline::Version>,
     dock_search: bool,
     show_replace: bool,
     batch: Vec<review::Edit>,
@@ -248,6 +273,7 @@ pub struct Workspace {
     pins: Vec<PathBuf>,
     transient: Option<PathBuf>,
     history: Vec<String>,
+    recent_commands: Vec<Msg>,
     limit: usize,
     replacement: Entity<InputState>,
     shells: Vec<Entity<terminal::Shell>>,
@@ -262,6 +288,10 @@ pub struct Workspace {
     primary: Option<PathBuf>,
     secondary: Option<PathBuf>,
     preview: Option<(String, Entity<EditorState>)>,
+    peek: bool,
+    marks: Vec<Hit>,
+    edit_trail: Vec<Hit>,
+    groups: Vec<disk::TabGroup>,
     back: Vec<Hit>,
     forward: Vec<Hit>,
     lang: usize,
@@ -351,6 +381,11 @@ impl Workspace {
     }
     fn persist(&self, cx: &App) -> bool {
         let session = Session {
+            marks: self.marks.clone(),
+            edits: self.edit_trail.clone(),
+            groups: self.groups.clone(),
+            back: self.back.clone(),
+            forward: self.forward.clone(),
             text_all: self.text_all,
             recent: self.recent.clone(),
             projects: self.projects.clone(),
@@ -392,7 +427,13 @@ impl Workspace {
         }
         true
     }
-    pub fn new(args: Vec<PathBuf>, smoke: bool, w: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        args: Vec<PathBuf>,
+        location: Option<(usize, usize)>,
+        smoke: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let session: Session = fs::read(disk::session())
             .ok()
             .and_then(|s| serde_json::from_slice(&s).ok())
@@ -416,12 +457,17 @@ impl Workspace {
             primary: None,
             secondary: None,
             preview: None,
-            back: vec![],
-            forward: vec![],
+            tree: explorer::Tree::new(&session, w, cx),
+            peek: false,
+            marks: session.marks,
+            edit_trail: session.edits,
+            groups: session.groups,
+            back: session.back,
+            forward: session.forward,
             lang,
             light: session.light,
             sidebar: true,
-            tree: explorer::Tree::new(&session, w, cx),
+
             mode: Explorer,
             query: query.clone(),
             search_options: Default::default(),
@@ -452,6 +498,8 @@ impl Workspace {
             shell: None,
             terminal_visible: false,
             zoom: session.zoom.unwrap_or(14.).clamp(10., 30.),
+            journal: timeline::Journal::new(),
+            version: None,
             dock_search: false,
             show_replace: false,
             batch: vec![],
@@ -465,6 +513,7 @@ impl Workspace {
             pins: session.pins,
             transient: None,
             history: vec![],
+            recent_commands: vec![],
             limit: 500,
             shells: vec![],
             replacement: cx.new(|cx| InputState::new(w, cx).placeholder(Replacement.get(lang))),
@@ -600,6 +649,10 @@ impl Workspace {
                 tick = tick.wrapping_add(1);
                 if this
                     .update_in(cx, |s, w, cx| {
+                        if let Some(e) = s.journal.error() {
+                            s.error(e);
+                            cx.notify();
+                        }
                         if tick % 4 == 0 {
                             s.check_disk(w, cx);
                         }
@@ -667,6 +720,7 @@ impl Workspace {
             weak.update(cx, |s, cx| s.flush(cx)).unwrap_or(true)
         });
         cx.on_app_quit(|s, cx| {
+            s.journal.drain();
             if !s.flush(cx) {
                 eprintln!("Folio recovery: {}", s.info);
             }
@@ -698,7 +752,21 @@ impl Workspace {
                 .iter()
                 .position(|t| Some(&t.path) == target.as_ref())
                 .unwrap_or(0);
-            s.select(i, w, cx);
+            if let Some((line, col)) = location {
+                s.open_position(
+                    Hit {
+                        path: s.tabs[i].path.clone(),
+                        line,
+                        ..Default::default()
+                    },
+                    true,
+                    Some(col),
+                    w,
+                    cx,
+                );
+            } else {
+                s.select(i, w, cx);
+            }
         }
         cx.observe_window_activation(w, |s, w, cx| {
             if w.is_window_active() {
@@ -898,6 +966,7 @@ impl Workspace {
         self.follow_search_scope(w, cx);
         self.info.clear();
         self.preview = None;
+        self.version = None;
         self.follow_file();
         self.refresh_outline(cx);
         let t = &self.tabs[i];
@@ -906,6 +975,16 @@ impl Workspace {
         cx.notify()
     }
     fn open(&mut self, h: Hit, jump: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_position(h, jump, None, w, cx)
+    }
+    fn open_position(
+        &mut self,
+        h: Hit,
+        jump: bool,
+        column: Option<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut h = h;
         let mut jump = jump;
         let existing = self.tabs.iter().position(|t| t.path == h.path);
@@ -943,6 +1022,11 @@ impl Workspace {
             let conflict =
                 dirty && (original != current_hash || !p.is_file() || large || p.is_symlink());
             let large = large && !dirty;
+            let recovered_disk = if dirty && p.is_file() {
+                timeline::Source::saved(&content)
+            } else {
+                None
+            };
             let value = draft.map(|d| d.body).unwrap_or(content);
             let value = if !matches!(endings, Endings::Lf) {
                 value.replace("\r\n", "\n")
@@ -959,6 +1043,7 @@ impl Workspace {
             let editor = cx.new(|cx| {
                 let mut editor = EditorState::new(w, cx)
                     .language(lang)
+                    .tab_size(editing::indentation(&p, lang))
                     .line_number(prefs.line_numbers)
                     .match_brackets(true)
                     .folding(true)
@@ -998,6 +1083,20 @@ impl Workspace {
                         s.transient = None;
                     }
                     t.refresh_dirty(cx);
+                    if t.dirty {
+                        let hit = t.location(cx);
+                        if s.edit_trail
+                            .first()
+                            .is_some_and(|h| h.path == hit.path && h.line == hit.line)
+                        {
+                            s.edit_trail[0].col = hit.col;
+                        } else {
+                            s.edit_trail
+                                .retain(|h| h.path != hit.path || h.line != hit.line);
+                            s.edit_trail.insert(0, hit);
+                            s.edit_trail.truncate(128);
+                        }
+                    }
                     if matches!(s.mode, Search | Symbols | Refs) {
                         s.results_changed = true;
                     }
@@ -1059,7 +1158,18 @@ impl Workspace {
                 }
                 cx.notify();
             });
+            let source = if dirty {
+                recovered_disk
+            } else if !large && editor.read(cx).text().len() <= 4 * 1024 * 1024 {
+                Some(timeline::Source::Open(
+                    editor.read(cx).text().clone(),
+                    endings.clone(),
+                ))
+            } else {
+                None
+            };
             let tab = Tab {
+                track: self.journal.track(&p, &self.prefs, source),
                 editor: Some(editor),
                 offset: 0,
                 saved: None,
@@ -1091,21 +1201,26 @@ impl Workspace {
                 i
             } else {
                 self.tabs.push(tab);
+                self.refresh_tab_query(cx);
                 self.tabs.len() - 1
             }
         };
         self.select(i, w, cx);
-        if jump && self.tabs[i].large && (h.line > 0 || h.col > 0) {
-            self.seek_line(i, h.line, h.col, w, cx);
+        if jump && self.tabs[i].large {
+            self.load_page(i, None, h.line, (h.col, column), w, cx);
             return;
         }
         if jump {
             self.tabs[i].editor().update(cx, |e, cx| {
                 let line = h.line.min(e.text().lines_len().saturating_sub(1));
                 let row = e.text().slice_line(line).to_string();
-                let count = row[..row.floor_char_boundary(h.col.min(row.len()))]
-                    .chars()
-                    .count();
+                let count = if let Some(column) = column {
+                    column.min(row.chars().count())
+                } else {
+                    row[..row.floor_char_boundary(h.col.min(row.len()))]
+                        .chars()
+                        .count()
+                };
                 e.set_cursor_position(Position::new(line as u32, count as u32), w, cx);
             })
         }
@@ -1171,7 +1286,11 @@ impl Workspace {
             if !tab.path.is_symlink()
                 && let Ok((text, large)) = disk::read(&tab.path)
             {
-                if disk::hash(&text) == tab.original && !large && !tab.large {
+                let unchanged = !large && !tab.large && disk::hash(&text) == tab.original;
+                if !large && (!unchanged || tab.conflict) {
+                    tab.track.change(&tab.path, External, Some(&text));
+                }
+                if unchanged {
                     tab.conflict = false;
                     if !tab.dirty {
                         let _ = fs::remove_file(disk::draft(&tab.path));
@@ -1212,6 +1331,9 @@ impl Workspace {
                     });
                     continue;
                 }
+            }
+            if now.is_none() {
+                tab.track.change(&tab.path, Missing, None);
             }
             tab.conflict = true;
         }
