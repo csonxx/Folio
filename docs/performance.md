@@ -61,3 +61,15 @@ FOLIO_SOAK_SECONDS=28800 dist/Folio.app/Contents/MacOS/Folio --smoke
 ```
 
 Sample this process separately for resident memory. A stable live buffer count alone cannot establish a memory bound. This synthetic workload excludes language servers and external tools.
+
+## Editing and external changes
+
+Run `python3 scripts/edit_probe.py dist/Folio.app/Contents/MacOS/Folio` from the project directory. This launches the native editor with an isolated profile. A separate Python process creates a file, writes it in place, replaces it by rename, moves it, recreates it and deletes it. The desktop waits for its normal watcher, tree, draft and live-search updates. The smoke test reopens a recovered tab three times with an unresolved disk conflict. It also tests deferred drafts, line endings, nested directory changes, selecting files for replacement, undoing a replacement batch and saving a batch.
+
+Times include editor model updates or synchronous Save command execution. They exclude keyboard delivery and display latency. Each size uses 30 one-character insertions and ten saves. P95 uses nearest rank. External change samples include a 30 ms polling interval. Use multiple fresh processes for repeatability.
+
+## Workspace reading
+
+Run `dist/Folio.app/Contents/MacOS/Folio --read-probe ROOT FILE SYMBOL`. Supply a file inside the workspace containing a known call. Folio uses an isolated temporary profile, places the cursor on the first occurrence, invokes definition and reference lookup, searches for the original filename and then runs text and symbol searches. Each stage prints first and final timing, including inventory work, sampled about every 25 ms. The probe rests for 30 seconds before exiting. Set `FOLIO_METRICS=1` for additional internal timers. This exercise opens files for reading and does not edit the project.
+
+A nonzero `FOLIO_SOAK_SECONDS` on the ordinary smoke test starts the window hidden. The loop performs a pair of verified temporary saves every 120 tab switches and emits a heartbeat. It exercises model and storage behavior without measuring visible rendering performance.

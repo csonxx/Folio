@@ -142,14 +142,17 @@ impl Workspace {
         let functions = self.functions_only;
         let limit = self.limit;
         let recent = self.recent.clone();
+        let opened = self.tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
         let mut buffers = HashMap::new();
         if matches!(mode, Search | Refs | Symbols | Definition) {
-            for t in self.tabs.iter().filter(|t| {
-                t.dirty
-                    && t.editor.is_some()
-                    && scope.as_ref().is_none_or(|p| t.path.starts_with(p))
-            }) {
-                buffers.insert(t.path.clone(), t.editor().read(cx).value().to_string());
+            for t in self
+                .tabs
+                .iter()
+                .filter(|t| t.dirty && scope.as_ref().is_none_or(|p| t.path.starts_with(p)))
+            {
+                if let Some(body) = t.snapshot(cx) {
+                    buffers.insert(t.path.clone(), body);
+                }
             }
         }
         match mode {
@@ -272,7 +275,7 @@ impl Workspace {
                 let glob = self.pattern.read(cx).value().to_string();
                 let indexed = refs
                     && term.chars().all(|c| c.is_alphanumeric() || c == '_')
-                    && self.demand.as_ref().is_some_and(|d| d.indexed);
+                    && term.is_ascii();
                 self.busy = true;
                 self.info.clear();
                 cx.spawn_in(w, async move |this, cx| {
@@ -286,37 +289,36 @@ impl Workspace {
                     }
                     let (send, receive) = async_channel::unbounded();
                     let task = cx.background_executor().spawn(async move {
-                        let mut list = vec![];
-                        if indexed {
-                            for root in roots
-                                .iter()
-                                .filter(|r| scope.as_ref().is_none_or(|p| p.starts_with(r)))
-                            {
-                                list.extend(Index::open(root)?.candidates(&term)?);
-                            }
-                        }
-                        let mut inputs = if indexed {
-                            list.iter()
-                                .filter(|p| scope.as_ref().is_none_or(|r| p.starts_with(r)))
-                                .map(|p| p.as_path())
-                                .collect::<Vec<_>>()
-                        } else {
-                            paths
-                                .iter()
-                                .flat_map(|ps| {
-                                    subtree(ps, scope.as_deref()).iter().map(|p| p.as_path())
-                                })
-                                .collect()
-                        };
-                        for p in buffers.keys() {
-                            if !inputs.contains(&p.as_path()) {
-                                inputs.push(p.as_path())
-                            }
-                        }
+                        let mut inputs = paths
+                            .iter()
+                            .flat_map(|ps| {
+                                subtree(ps, scope.as_deref()).iter().map(|p| p.as_path())
+                            })
+                            .collect::<Vec<_>>();
                         if refs {
                             inputs.retain(|p| {
                                 origin.as_ref().is_some_and(|o| language(o) == language(p))
                             });
+                            if indexed {
+                                for root in roots
+                                    .iter()
+                                    .filter(|r| scope.as_ref().is_none_or(|p| p.starts_with(r)))
+                                {
+                                    Index::open(root)?.reference_inputs(
+                                        &term,
+                                        &mut inputs,
+                                        &cancelled,
+                                    )?;
+                                }
+                            }
+                        }
+                        for p in buffers.keys() {
+                            if (!refs
+                                || origin.as_ref().is_some_and(|o| language(o) == language(p)))
+                                && !inputs.contains(&p.as_path())
+                            {
+                                inputs.push(p.as_path())
+                            }
                         }
                         if !refs && !glob.trim().is_empty() {
                             let mut builder = ignore::overrides::OverrideBuilder::new("");
@@ -386,8 +388,9 @@ impl Workspace {
                         }
                         s.busy = false;
                         if s.mode == Search {
-                            s.hits
-                                .sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+                            // Batches already contain contiguous hits per file. Never move
+                            // the selected result when a slower worker finishes.
+
                             s.grouped = s.hits.clone();
                         }
                         if let Err(e) = result {
@@ -432,13 +435,32 @@ impl Workspace {
                                 let q = q.replace('/', "\\");
                                 let (q, line) = file_location(&q);
                                 let mut ranked = vec![];
-                                for p in paths.iter().flat_map(|ps| subtree(ps, scope.as_deref())) {
+                                for p in paths
+                                    .iter()
+                                    .flat_map(|ps| subtree(ps, scope.as_deref()))
+                                    .chain(opened.iter().filter(|p| {
+                                        !paths.iter().any(|ps| {
+                                            subtree(ps, scope.as_deref()).binary_search(p).is_ok()
+                                        })
+                                    }))
+                                {
                                     if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                                         break;
                                     }
                                     let name = base(p).to_lowercase();
                                     let original = base(p);
-                                    let score = if name == q {
+                                    let score = if q.contains(std::path::MAIN_SEPARATOR) {
+                                        let Some(leaf) = q.rsplit(std::path::MAIN_SEPARATOR).next()
+                                        else {
+                                            continue;
+                                        };
+                                        if !name.contains(leaf)
+                                            || !relative_path(p, &roots).to_lowercase().contains(q)
+                                        {
+                                            continue;
+                                        }
+                                        if name == leaf { 0 } else { 1 }
+                                    } else if name == q {
                                         0
                                     } else if name.starts_with(q) {
                                         1
@@ -450,11 +472,6 @@ impl Workspace {
                                         fuzzy(q, &name).filter(|v| *v <= q.len() * 2 + 4)
                                     {
                                         5 + cost
-                                    } else if q.contains(std::path::MAIN_SEPARATOR)
-                                        && let Some(cost) =
-                                            fuzzy(q, &relative_path(p, &roots).to_lowercase())
-                                    {
-                                        100 + cost
                                     } else {
                                         continue;
                                     };
@@ -491,16 +508,23 @@ impl Workspace {
                                     query.rsplit_once(['.', '/']).unwrap_or(("", &query));
                                 let owner = owner.to_lowercase();
                                 for idx in indices()? {
-                                    hits.extend(idx.lookup_limit(
-                                        needle,
-                                        false,
-                                        scope.as_deref(),
-                                        functions,
-                                        limit,
-                                        &owner,
-                                    )?);
+                                    hits.extend(
+                                        idx.lookup_limit(
+                                            needle,
+                                            false,
+                                            scope.as_deref(),
+                                            functions,
+                                            limit,
+                                            &owner,
+                                        )?
+                                        .into_iter()
+                                        .filter(|h| idx.current(&h.path)),
+                                    );
                                 }
-                                hits.retain(|h| !buffers.contains_key(&h.path));
+                                hits.retain(|h| {
+                                    !buffers.contains_key(&h.path)
+                                        && paths.iter().any(|ps| ps.binary_search(&h.path).is_ok())
+                                });
                                 for (p, body) in &buffers {
                                     hits.extend(
                                         declarations(language(p), p, body)
@@ -710,8 +734,9 @@ impl Workspace {
                     let _ = this.update(cx, |s, cx| {
                         s.busy = false;
                         if s.mode == Search {
-                            s.hits
-                                .sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+                            // Batches already contain contiguous hits per file. Never move
+                            // the selected result when a slower worker finishes.
+
                             s.grouped = s.hits.clone();
                         }
                         if let Err(e) = result {
@@ -738,6 +763,9 @@ impl Workspace {
             }
             let jump = !matches!(mode, Files | Changes | Favorites)
                 || (mode == Files && file_location(&self.query.read(cx).value()).1.is_some());
+            if mode == Search {
+                self.dock_search = true;
+            }
             self.open(h, jump, w, cx);
             if matches!(
                 mode,
@@ -774,6 +802,7 @@ impl Workspace {
             self.secondary = None
         }
         let tab = self.tabs.remove(i);
+        self.batch.retain(|e| e.path != tab.path);
         if self.transient.as_ref() == Some(&tab.path) {
             self.transient = None;
         }
@@ -808,12 +837,9 @@ impl Workspace {
         if let Some(i) = self.active {
             let t = &mut self.tabs[i];
             if t.dirty && !t.large && !t.conflict {
-                let body = t.body(cx);
-                match disk::save(&t.path, &t.original, &body) {
+                match t.write(cx) {
                     Ok(()) => {
-                        t.original = disk::hash(&body);
-                        t.stamp = stamp(&t.path);
-                        t.dirty = false;
+                        self.batch.retain(|e| e.path != t.path);
                         if t.path == actions::prefs() {
                             match actions::Preferences::read() {
                                 Ok(p) => self.prefs = p,
@@ -825,8 +851,7 @@ impl Workspace {
                         }
                     }
                     Err(e) => {
-                        t.conflict =
-                            fs::read_to_string(&t.path).is_ok_and(|v| disk::hash(&v) != t.original);
+                        t.conflict = !disk::unchanged(&t.path, &t.original);
                         self.error(e);
                     }
                 }
@@ -844,6 +869,8 @@ impl Workspace {
     pub(super) fn switch_search(&mut self, m: Msg, w: &mut Window, cx: &mut Context<Self>) {
         self.remember_search(cx);
         self.mode = m;
+        self.search_options.all = m == Files || (m == Search && self.text_all);
+        self.scope = self.search_scope();
         self.info.clear();
         self.query.update(cx, |e, cx| e.focus(w, cx));
         self.filter(w, cx)
@@ -860,6 +887,15 @@ impl Workspace {
                 self.scroll.scroll_to_item(i, ScrollStrategy::Top);
                 self.choose(i, w, cx)
             }
+            return;
+        }
+        if matches!(m, ReplacePanel | DockSearch) {
+            if m == ReplacePanel {
+                self.show_replace = !self.show_replace;
+            } else {
+                self.dock_search = !self.dock_search;
+            }
+            cx.notify();
             return;
         }
         if m == More {
@@ -931,6 +967,61 @@ impl Workspace {
                 Ok(p) => self.open(Hit::file(p), false, w, cx),
                 Err(e) => self.error(e),
             },
+            CloseOthers | CloseRight => {
+                if let Some(idx) = self.active {
+                    for n in (0..self.tabs.len()).rev() {
+                        let t = &self.tabs[n];
+                        if n != idx
+                            && (m == CloseOthers || n > idx)
+                            && !t.dirty
+                            && !t.conflict
+                            && !self.pins.contains(&t.path)
+                        {
+                            self.close(n, w, cx)
+                        }
+                    }
+                }
+            }
+            CompareDisk => {
+                if let Some(t) = self.current().filter(|t| !t.large) {
+                    match disk::read(&t.path) {
+                        Ok((other, false)) => {
+                            let mine = t.body(cx);
+                            let seq = self.seq;
+                            cx.spawn_in(w, async move |this, cx| {
+                                let diff = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        similar::TextDiff::from_lines(&other, &mine)
+                                            .unified_diff()
+                                            .header("disk", "editor")
+                                            .to_string()
+                                    })
+                                    .await;
+                                let _ = this.update_in(cx, |s, w, cx| {
+                                    if seq != s.seq {
+                                        return;
+                                    }
+                                    s.secondary = None;
+                                    s.preview = Some((
+                                        s.t(CompareDisk).into(),
+                                        cx.new(|cx| {
+                                            EditorState::new(w, cx)
+                                                .language("diff")
+                                                .default_value(diff)
+                                        }),
+                                    ));
+                                    cx.notify()
+                                });
+                            })
+                            .detach()
+                        }
+                        Ok(_) => self.error(self.t(Large)),
+                        Err(e) => self.error(e),
+                    }
+                }
+            }
+            SaveBatch | UndoBatch => self.finish_batch(m == SaveBatch, w, cx),
             SaveAs => self.save_copy(false, w, cx),
             Save if self.current().is_some_and(|t| disk::scratch(&t.path)) => {
                 self.save_copy(false, w, cx)
@@ -1126,11 +1217,19 @@ impl Workspace {
                 if let Some(t) = self.current() {
                     let path = t.path.clone();
                     let root = path.parent().unwrap().to_owned();
+                    let buffer = (m == Diff && t.dirty && !t.large).then(|| t.body(cx));
                     let seq = self.seq;
                     cx.spawn_in(w, async move |this, cx| {
                         let result = cx
                             .background_executor()
                             .spawn(async move {
+                                if let Some(text) = buffer {
+                                    let old = disk::head_text(&path)?;
+                                    return Ok(similar::TextDiff::from_lines(&old, &text)
+                                        .unified_diff()
+                                        .header("HEAD", base(&path))
+                                        .to_string());
+                                }
                                 disk::git(
                                     &root,
                                     if m == StagedDiff {
@@ -1150,6 +1249,11 @@ impl Workspace {
                             }
                             match result {
                                 Ok(value) => {
+                                    let value = if value.is_empty() {
+                                        s.t(Msg::Empty).to_owned()
+                                    } else {
+                                        value
+                                    };
                                     s.secondary = None;
                                     s.preview = Some((
                                         s.t(m).into(),
@@ -1176,10 +1280,9 @@ impl Workspace {
             _ => {
                 self.sidebar = true;
                 if matches!(m, Search | Files | Symbols | Refs) {
-                    self.search_options.all = false;
-                    self.scope = self
-                        .current_project()
-                        .filter(|p| self.current().is_some_and(|t| t.path.starts_with(p)));
+                    self.search_options.all = m == Files || (m == Search && self.text_all);
+                    self.mode = m;
+                    self.scope = self.search_scope();
                 }
                 if m == Changes {
                     for r in self.roots.clone() {

@@ -181,7 +181,22 @@ impl Workspace {
         let name = if root {
             item.label.to_uppercase()
         } else {
-            item.label.clone()
+            let budget =
+                (((self.tree.width - 72. - item.depth as f32 * 15.) / 7.3) as usize).max(9);
+            let len = item.label.chars().count();
+            if !dir && len > budget {
+                let tail = budget / 2;
+                format!(
+                    "{}…{}",
+                    item.label
+                        .chars()
+                        .take(budget - tail - 1)
+                        .collect::<String>(),
+                    item.label.chars().skip(len - tail).collect::<String>()
+                )
+            } else {
+                item.label.clone()
+            }
         };
         let path = p.clone();
         let drag = p.clone();
@@ -533,7 +548,7 @@ impl Workspace {
                                                             s.forward.clear();
                                                         }
                                                         s.open(h.clone(), true, w, cx);
-                                                        s.persist(cx)
+                                                        s.persist(cx);
                                                     })),
                                             )
                                         })

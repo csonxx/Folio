@@ -39,6 +39,19 @@ fn main() -> anyhow::Result<()> {
         );
     }
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    #[cfg(feature = "desktop")]
+    if args.first().is_some_and(|arg| arg == "--read-probe") {
+        anyhow::ensure!(args.len() == 4, "--read-probe ROOT FILE SYMBOL");
+        let temp = tempfile::tempdir()?;
+        let root = std::fs::canonicalize(&args[1])?;
+        let file = std::fs::canonicalize(&args[2])?;
+        anyhow::ensure!(
+            root.is_dir() && file.is_file() && file.starts_with(&root),
+            "Invalid probe inputs"
+        );
+        index::DATA_OVERRIDE.set(temp.path().to_owned()).unwrap();
+        return desktop(vec![root.into_os_string(), file.into_os_string()], false);
+    }
     if let Some(option) = args
         .first()
         .and_then(|x| x.to_str())
@@ -57,6 +70,7 @@ fn desktop(args: Vec<std::ffi::OsString>, smoke: bool) -> anyhow::Result<()> {
         .iter()
         .filter_map(|p| std::path::Path::new(p).canonicalize().ok())
         .collect::<Vec<_>>();
+    let hidden = smoke && std::env::var_os("FOLIO_SOAK_SECONDS").is_some();
     gpui_kit::application()
         .with_assets(filetypes::Assets)
         .run(move |cx| {
@@ -81,6 +95,8 @@ fn desktop(args: Vec<std::ffi::OsString>, smoke: bool) -> anyhow::Result<()> {
             let bounds = Bounds::centered(None, size(px(1160.), px(755.)), cx);
             gpui_kit::open_window(
                 WindowOptions {
+                    show: !hidden,
+                    focus: !hidden,
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(720.), px(440.))),
                     titlebar: Some(TitlebarOptions {
@@ -99,7 +115,9 @@ fn desktop(args: Vec<std::ffi::OsString>, smoke: bool) -> anyhow::Result<()> {
                 },
             )
             .detach_and_log_err(cx);
-            cx.activate(true);
+            if !hidden {
+                cx.activate(true);
+            }
         });
     Ok(())
 }

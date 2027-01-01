@@ -10,6 +10,7 @@ use std::{
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
+    pub text_all: bool,
     pub recent: Vec<PathBuf>,
     pub projects: Vec<PathBuf>,
     pub pins: Vec<PathBuf>,
@@ -50,14 +51,33 @@ pub struct Draft {
 pub fn hash(s: &str) -> String {
     blake3::hash(s.as_bytes()).to_hex().to_string()
 }
+pub fn recovered(p: &Path) -> Result<Option<Draft>> {
+    match fs::read(draft(p)) {
+        Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+pub fn unchanged(p: &Path, expected: &str) -> bool {
+    !p.is_symlink() && read(p).is_ok_and(|(text, large)| !large && hash(&text) == expected)
+}
 pub fn save(p: &Path, expected: &str, body: &str) -> Result<()> {
-    let old = fs::read_to_string(p)?;
-    ensure!(hash(&old) == expected, "File changed");
+    ensure!(unchanged(p, expected), "File changed");
     ensure!(
         !p.is_symlink() && !fs::metadata(p)?.permissions().readonly(),
         "Read only"
     );
-    persist(p, body.as_bytes())?;
+    // Stage the complete file first. Recheck the destination just before replacement.
+    let mut tmp = tempfile::NamedTempFile::new_in(p.parent().unwrap())?;
+    tmp.write_all(body.as_bytes())?;
+    tmp.as_file()
+        .set_permissions(fs::metadata(p)?.permissions())?;
+    #[cfg(unix)]
+    rustix::fs::fsync(tmp.as_file())?;
+    #[cfg(not(unix))]
+    tmp.as_file().sync_data()?;
+    ensure!(unchanged(p, expected), "File changed");
+    tmp.persist(p)?;
     let _ = fs::remove_file(draft(p));
     Ok(())
 }
@@ -382,5 +402,20 @@ fn move_preserves_existing_files() -> Result<()> {
     move_exclusive(&a, &dir.join("one.go"))?;
     assert_eq!(fs::read_to_string(dir.join("one.go"))?, "one");
     assert!(move_exclusive(&dir, &dir.join("inner")).is_err());
+    Ok(())
+}
+
+#[test]
+fn never_recreate_or_truncate_on_save() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let p = tmp.path().join("deleted");
+    assert!(save(&p, &hash("before"), "mine").is_err());
+    assert!(!p.exists());
+    fs::write(&p, "after!")?;
+    assert!(save(&p, &hash("before"), "mine").is_err());
+    assert_eq!(fs::read(&p)?, b"after!");
+    fs::File::create(&p)?.set_len(17 * 1024 * 1024)?;
+    assert!(save(&p, &hash("before"), "mine").is_err());
+    assert_eq!(fs::metadata(p)?.len(), 17 * 1024 * 1024);
     Ok(())
 }

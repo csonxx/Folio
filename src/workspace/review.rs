@@ -1,6 +1,7 @@
 use super::*;
 pub(super) struct Edit {
-    path: PathBuf,
+    pub(super) path: PathBuf,
+    pub(super) enabled: bool,
     before: String,
     after: String,
     pub(super) row: usize,
@@ -54,8 +55,8 @@ impl Workspace {
         let open = self
             .tabs
             .iter()
-            .filter(|t| paths.contains(&t.path) && t.editor.is_some())
-            .map(|t| (t.path.clone(), t.editor().read(cx).value().to_string()))
+            .filter(|t| paths.contains(&t.path) && t.dirty)
+            .filter_map(|t| Some((t.path.clone(), t.snapshot(cx)?)))
             .collect::<HashMap<_, _>>();
         self.remember_search(cx);
         self.cancel_query();
@@ -100,6 +101,7 @@ impl Workspace {
                                 .to_string(),
                         );
                         edits.push(Edit {
+                            enabled: true,
                             path,
                             before: disk::hash(&old),
                             after: new,
@@ -144,7 +146,14 @@ impl Workspace {
         if self.mode != Review || self.edits.is_empty() {
             return;
         }
-        let edits = std::mem::take(&mut self.edits);
+        if !self.edits.iter().any(|e| e.enabled) {
+            return;
+        }
+        self.check_disk(w, cx);
+        let edits = std::mem::take(&mut self.edits)
+            .into_iter()
+            .filter(|e| e.enabled)
+            .collect::<Vec<_>>();
         self.preview = None;
         let mut targets = vec![];
         // Validate the entire preview before changing any buffer.
@@ -164,13 +173,60 @@ impl Workspace {
             targets.push(t.editor().clone());
         }
         self.mode = Explorer;
-        for (e, edit) in targets.into_iter().zip(edits) {
+        self.batch.clear();
+        for (e, mut edit) in targets.into_iter().zip(edits) {
+            let before = e.read(cx).value().to_string();
+            edit.before = disk::hash(&edit.after);
+            let replacement = std::mem::replace(&mut edit.after, before);
+            self.batch.push(edit);
             e.update(cx, |e, cx| {
-                e.replace_ranges([(0..e.value().len(), edit.after)], w, cx)
+                e.replace_ranges([(0..e.value().len(), replacement)], w, cx)
             });
             if let Some(t) = self.tabs.iter_mut().find(|t| t.editor.as_ref() == Some(&e)) {
-                t.dirty = true;
+                t.refresh_dirty(cx);
                 if let Err(err) = t.backup(cx) {
+                    self.error(err)
+                }
+            }
+        }
+        self.persist(cx);
+        cx.notify()
+    }
+    // One undo group per review. Refuse the whole operation after a manual edit.
+    pub(super) fn finish_batch(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.check_disk(w, cx);
+        let mut indices = vec![];
+        for e in &self.batch {
+            let Some(i) = self.tabs.iter().position(|t| {
+                t.path == e.path
+                    && t.dirty
+                    && !t.conflict
+                    && t.editor.is_some()
+                    && disk::hash(&t.editor().read(cx).value()) == e.before
+                    && (!save || (!disk::scratch(&t.path) && disk::unchanged(&t.path, &t.original)))
+            }) else {
+                self.error(format!("{} · {}", self.t(Unsaved), e.path.display()));
+                cx.notify();
+                return;
+            };
+            indices.push(i);
+        }
+        for (i, e) in indices.into_iter().zip(std::mem::take(&mut self.batch)) {
+            if save {
+                let tab = &mut self.tabs[i];
+                if let Err(err) = tab.write(cx) {
+                    self.error(format!("{} · {err}", e.path.display()));
+                    self.batch.push(e);
+                } else if let Some(root) = self.roots.iter().find(|r| tab.path.starts_with(r)) {
+                    let _ = self.events.try_send(root.clone());
+                }
+            } else {
+                let tab = &mut self.tabs[i];
+                tab.editor().update(cx, |state, cx| {
+                    state.replace_ranges([(0..state.value().len(), e.after)], w, cx)
+                });
+                tab.refresh_dirty(cx);
+                if let Err(err) = tab.backup(cx) {
                     self.error(err)
                 }
             }
@@ -208,6 +264,8 @@ impl Workspace {
                 .spawn(async move {
                     let body = if let Some(v) = body {
                         v.to_string()
+                    } else if let Ok(Some(d)) = disk::recovered(&hit.path) {
+                        d.body
                     } else if fs::metadata(&hit.path).is_ok_and(|m| m.len() < 4 * 1024 * 1024) {
                         fs::read_to_string(&hit.path).unwrap_or_default()
                     } else {

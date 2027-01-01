@@ -239,3 +239,112 @@ pub(super) fn resolve(
     // A resolved import must never fall back to a namesake in a different package.
     Some(hits)
 }
+
+// Prefer lexical bindings on the path from the use to its enclosing functions.
+// A declaration in a sibling block or another closure cannot bind this use.
+pub(super) fn local_binding(path: &Path, src: &str, start: usize, name: &str) -> Option<Hit> {
+    let tree = parse("go", src)?;
+    let mut scope = tree
+        .root_node()
+        .descendant_for_byte_range(start, start + name.len())?;
+    loop {
+        let mut binding = None;
+        let mut inspect = |decl: Node| {
+            let mut c = decl.walk();
+            for id in decl.children_by_field_name("name", &mut c) {
+                if text(id, src) == name {
+                    binding = Some(id.start_position());
+                }
+            }
+            if matches!(
+                decl.kind(),
+                "short_var_declaration" | "range_clause" | "receive_statement"
+            ) && text(decl, src).contains(":=")
+                && let Some(left) = field(decl, "left")
+            {
+                for id in left.named_children(&mut c) {
+                    if id.kind() == "identifier" && text(id, src) == name {
+                        binding = Some(id.start_position());
+                    }
+                }
+            }
+        };
+        match scope.kind() {
+            "statement_list"
+            | "block"
+            | "if_statement"
+            | "for_statement"
+            | "expression_switch_statement"
+            | "communication_case" => {
+                let mut c = scope.walk();
+                for n in scope
+                    .named_children(&mut c)
+                    .take_while(|n| n.end_byte() <= start)
+                {
+                    match n.kind() {
+                        "short_var_declaration" | "range_clause" | "receive_statement" => {
+                            inspect(n)
+                        }
+                        "for_clause" => {
+                            if let Some(node) = field(n, "initializer") {
+                                inspect(node)
+                            }
+                        }
+                        "var_declaration" | "const_declaration" => walk(n, |d| {
+                            if matches!(d.kind(), "var_spec" | "const_spec") {
+                                inspect(d)
+                            }
+                        }),
+                        _ => {}
+                    }
+                }
+            }
+            "func_literal" | "function_declaration" | "method_declaration" => {
+                for key in ["receiver", "parameters", "result"] {
+                    if let Some(list) = field(scope, key)
+                        && list.kind() == "parameter_list"
+                        && list.end_byte() <= start
+                    {
+                        let mut c = list.walk();
+                        for n in list.named_children(&mut c) {
+                            inspect(n);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(p) = binding {
+            return Some(Hit {
+                path: path.to_owned(),
+                line: p.row,
+                col: p.column,
+                label: name.to_string(),
+                detail: src
+                    .lines()
+                    .nth(p.row)
+                    .unwrap_or("")
+                    .trim()
+                    .chars()
+                    .take(150)
+                    .collect(),
+            });
+        }
+        scope = scope.parent()?;
+    }
+}
+#[test]
+fn lexical_shadowing() {
+    for (code, line) in [
+        ("func Task(){\n Run := func(){}\n Run()\n}", 3),
+        ("func Task(Run func()){\n Run()\n}", 2),
+        ("func Task(){\n Run := func(){}\n func(){Run()}()\n}", 3),
+        ("func Task(){\n {Run := func(){};Run()}\n Run()\n}", 1),
+        ("func Task(){\n var Run func()\n Run()\n}", 3),
+    ] {
+        let src = format!("package sample\nfunc Run(){{}}\n{code}");
+        let hits =
+            definitions(Path::new("main.go"), &src, src.rfind("Run()").unwrap(), &[]).unwrap();
+        assert_eq!(hits[0].line, line, "{code}");
+    }
+}

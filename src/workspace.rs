@@ -28,6 +28,11 @@ mod smoke;
 mod terminal;
 mod view;
 const SHORTCUTS: &[(Msg, &str)] = &[
+    (CompareDisk, ""),
+    (SaveBatch, ""),
+    (UndoBatch, ""),
+    (CloseOthers, ""),
+    (CloseRight, ""),
     (Recent, ""),
     (Projects, ""),
     (CycleTab, ""),
@@ -89,6 +94,7 @@ struct Tab {
     offset: u64,
     saved: Option<Hit>,
     original: String,
+    clean_len: usize,
     stamp: Option<(i64, i64)>,
     dirty: bool,
     conflict: bool,
@@ -135,8 +141,40 @@ impl Tab {
             ..Default::default()
         }
     }
+    fn snapshot(&self, cx: &App) -> Option<String> {
+        if let Some(e) = &self.editor {
+            return Some(e.read(cx).value().to_string());
+        }
+        disk::recovered(&self.path)
+            .ok()
+            .flatten()
+            .map(|d| d.body.replace("\r\n", "\n"))
+    }
+    fn refresh_dirty(&mut self, cx: &App) {
+        let was_dirty = self.dirty;
+        self.dirty = self.editor().read(cx).text().len() != self.clean_len
+            || disk::hash(&self.body(cx)) != self.original;
+        if !self.dirty && was_dirty {
+            let _ = fs::remove_file(disk::draft(&self.path));
+        }
+    }
+    fn write(&mut self, cx: &App) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.conflict && !self.large && !disk::scratch(&self.path),
+            "Cannot overwrite"
+        );
+        let body = self.body(cx);
+        disk::save(&self.path, &self.original, &body)?;
+        self.original = disk::hash(&body);
+        self.clean_len = self.editor().read(cx).text().len();
+        self.stamp = stamp(&self.path);
+        self.dirty = false;
+        Ok(())
+    }
     fn backup(&self, cx: &App) -> anyhow::Result<()> {
-        if self.dirty && self.saved.is_none() {
+        if (self.dirty || (self.conflict && !self.large && self.stamp.is_none()))
+            && self.saved.is_none()
+        {
             disk::persist(
                 &disk::draft(&self.path),
                 &serde_json::to_vec(&Draft {
@@ -165,6 +203,9 @@ struct Snapshot {
     changes: Vec<Hit>,
 }
 pub struct Workspace {
+    dock_search: bool,
+    show_replace: bool,
+    batch: Vec<review::Edit>,
     edits: Vec<review::Edit>,
     snippet: String,
     collapsed: HashSet<PathBuf>,
@@ -212,6 +253,8 @@ pub struct Workspace {
     busy: bool,
     focus: FocusHandle,
     icon: Arc<Image>,
+    text_all: bool,
+    results_changed: bool,
     pending: HashSet<PathBuf>,
     shell: Option<Entity<terminal::Shell>>,
     terminal_visible: bool,
@@ -270,8 +313,9 @@ impl Workspace {
     fn error(&mut self, e: impl std::fmt::Display) {
         self.info = format!("{} · {e}", self.t(Error));
     }
-    fn persist(&self, cx: &App) {
+    fn persist(&self, cx: &App) -> bool {
         let session = Session {
+            text_all: self.text_all,
             recent: self.recent.clone(),
             projects: self.projects.clone(),
             pins: self.pins.clone(),
@@ -288,17 +332,22 @@ impl Workspace {
         };
         if let Err(e) = disk::persist(&disk::session(), &serde_json::to_vec(&session).unwrap()) {
             eprintln!("{e}");
+            return false;
         }
+        true
     }
     fn flush(&mut self, cx: &App) -> bool {
-        self.persist(cx);
+        let persisted = self.persist(cx);
         for t in &self.tabs {
             if let Err(e) = t.backup(cx) {
                 self.error(e);
                 return false;
             }
         }
-        true
+        if !persisted {
+            self.error(self.t(Unsaved));
+        }
+        persisted
     }
     pub fn new(args: Vec<PathBuf>, smoke: bool, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let session: Session = fs::read(disk::session())
@@ -350,10 +399,15 @@ impl Workspace {
                 ImageFormat::Png,
                 include_bytes!("../assets/mark.png").to_vec(),
             )),
+            text_all: session.text_all,
+            results_changed: false,
             pending: HashSet::new(),
             shell: None,
             terminal_visible: false,
             zoom: session.zoom.unwrap_or(14.).clamp(10., 30.),
+            dock_search: false,
+            show_replace: false,
+            batch: vec![],
             edits: vec![],
             snippet: String::new(),
             collapsed: HashSet::new(),
@@ -413,7 +467,8 @@ impl Workspace {
                             .cloned()
                             .collect::<HashSet<_>>();
                         let watch = (!s.watchers.contains_key(&root)
-                            || s.snapshots.get(&root).is_none_or(|v| v.visible != visible))
+                            || (!cfg!(any(target_os = "macos", windows))
+                                && s.snapshots.get(&root).is_none_or(|v| v.visible != visible)))
                         .then(|| s.events.clone());
                         Some((visible, watch))
                     }) else {
@@ -466,7 +521,7 @@ impl Workspace {
                             s.rebuild();
                             s.scroll_active();
                         }
-                        if !expansion
+                        if (!expansion || changed)
                             && s.demand.as_ref().is_some_and(|d| {
                                 d.scope.as_ref().is_none_or(|dir| dir.starts_with(&root))
                             })
@@ -481,6 +536,32 @@ impl Workspace {
                         }
                         cx.notify()
                     });
+                }
+            }
+        })
+        .detach();
+        // Watchers only cover visible folders. Also check standalone and collapsed open files.
+        cx.spawn_in(w, async move |this, cx| {
+            let mut tick = 0u32;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                tick = tick.wrapping_add(1);
+                if this
+                    .update_in(cx, |s, w, cx| {
+                        if tick % 4 == 0 {
+                            s.check_disk(w, cx);
+                        }
+                        if std::mem::take(&mut s.results_changed)
+                            && matches!(s.mode, Search | Refs | Symbols)
+                        {
+                            s.filter(w, cx)
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
                 }
             }
         })
@@ -573,11 +654,31 @@ impl Workspace {
             }
         })
         .detach();
-        if smoke {
-            smoke::exercise(w, cx);
+        if std::env::args_os()
+            .nth(1)
+            .is_some_and(|v| v == "--read-probe")
+        {
+            smoke::read_probe(w, cx);
+        } else if smoke {
+            if std::env::var_os("FOLIO_EDIT_TEST").is_some() {
+                smoke::edit_test(w, cx);
+            } else {
+                smoke::exercise(w, cx);
+            }
         }
         s.persist(cx);
         s
+    }
+    fn search_scope(&self) -> Option<PathBuf> {
+        let t = self.current()?;
+        let r = self.root()?;
+        t.path.starts_with(&r).then(|| {
+            if self.mode == Search {
+                project(&t.path, &r)
+            } else {
+                checkout(&t.path, &r)
+            }
+        })
     }
     fn current_project(&self) -> Option<PathBuf> {
         let root = self.root()?;
@@ -683,6 +784,12 @@ impl Workspace {
             }
         });
         let mut watcher = watcher?;
+        // FSEvents and ReadDirectoryChangesW watch descendants at constant
+        // handle cost. Linux uses visible directories plus active search paths.
+        if cfg!(any(target_os = "macos", windows)) {
+            watcher.watch(root, notify::RecursiveMode::Recursive)?;
+            return Ok(watcher);
+        }
         for dir in visible {
             if dir.is_dir() {
                 watcher.watch(dir, notify::RecursiveMode::NonRecursive)?
@@ -705,9 +812,7 @@ impl Workspace {
     fn follow_search_scope(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         // Reference results stay bound to the symbol that was requested.
         if self.sidebar && matches!(self.mode, Search | Files | Symbols) {
-            let scope = self
-                .current_project()
-                .filter(|p| self.current().is_some_and(|t| t.path.starts_with(p)));
+            let scope = self.search_scope();
             if self.scope != scope {
                 self.scope = scope;
                 if !self.search_options.all {
@@ -717,6 +822,9 @@ impl Workspace {
         }
     }
     fn select(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if i >= self.tabs.len() {
+            return;
+        }
         if let Some(h) = self.tabs[i].saved.clone() {
             self.open(h, true, w, cx);
             return;
@@ -748,9 +856,13 @@ impl Workspace {
         let i = if let Some(i) = existing.filter(|i| self.tabs[*i].saved.is_none()) {
             i
         } else {
-            let draft = fs::read(disk::draft(&p))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Draft>(&b).ok());
+            let draft = match disk::recovered(&p) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.error(e);
+                    return;
+                }
+            };
             let (content, large) = match disk::read(&p) {
                 Ok(v) => v,
                 Err(_) if draft.is_some() => (String::new(), false),
@@ -759,11 +871,26 @@ impl Workspace {
                     return;
                 }
             };
-            let original = disk::hash(&content);
-            let crlf = content.contains("\r\n");
+            let current_hash = disk::hash(&content);
+            let clean_len = content.replace("\r\n", "\n").len();
+            let original = draft
+                .as_ref()
+                .map(|d| d.original.clone())
+                .unwrap_or_else(|| current_hash.clone());
+            let crlf = draft
+                .as_ref()
+                .map_or(&content, |d| &d.body)
+                .contains("\r\n");
             let dirty = draft.is_some();
-            let conflict = draft.as_ref().is_some_and(|d| d.original != original);
+            let conflict =
+                dirty && (original != current_hash || !p.is_file() || large || p.is_symlink());
+            let large = large && !dirty;
             let value = draft.map(|d| d.body).unwrap_or(content);
+            let value = if crlf {
+                value.replace("\r\n", "\n")
+            } else {
+                value
+            };
             let lang = if large || value.len() > 2 * 1024 * 1024 {
                 "text"
             } else {
@@ -809,7 +936,10 @@ impl Workspace {
                     if s.transient.as_ref() == Some(&t.path) {
                         s.transient = None;
                     }
-                    t.dirty = true;
+                    t.refresh_dirty(cx);
+                    if matches!(s.mode, Search | Symbols | Refs) {
+                        s.results_changed = true;
+                    }
                     let p = t.path.clone();
                     if s.pending.insert(p.clone()) {
                         cx.spawn(async move |this, cx| {
@@ -839,6 +969,7 @@ impl Workspace {
                 dirty,
                 conflict,
                 original,
+                clean_len,
                 large,
                 crlf,
                 _events: Some(events),
@@ -874,17 +1005,27 @@ impl Workspace {
         }
     }
     fn check_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = false;
         for tab in self.tabs.iter_mut().filter(|t| t.saved.is_none()) {
             let now = stamp(&tab.path);
             if now == tab.stamp {
                 continue;
             }
+            changed = true;
             tab.stamp = now;
-            if let Ok((text, large)) = disk::read(&tab.path) {
-                if disk::hash(&text) == tab.original {
+            if !tab.path.is_symlink()
+                && let Ok((text, large)) = disk::read(&tab.path)
+            {
+                if disk::hash(&text) == tab.original && !large && !tab.large {
+                    tab.conflict = false;
+                    if !tab.dirty {
+                        let _ = fs::remove_file(disk::draft(&tab.path));
+                    }
                     continue;
                 }
                 if !tab.dirty {
+                    let _ = fs::remove_file(disk::draft(&tab.path));
+                    tab.clean_len = text.replace("\r\n", "\n").len();
                     tab.offset = 0;
                     tab.original = disk::hash(&text);
                     tab.large = large;
@@ -892,7 +1033,15 @@ impl Workspace {
                     tab.conflict = false;
                     tab.editor().update(cx, |e, cx| {
                         let pos = e.cursor_position();
-                        e.set_value(text, w, cx);
+                        e.set_value(
+                            if tab.crlf {
+                                text.replace("\r\n", "\n")
+                            } else {
+                                text
+                            },
+                            w,
+                            cx,
+                        );
                         if (pos.line as usize) < e.text().lines_len() {
                             e.set_cursor_position(pos, w, cx)
                         }
@@ -902,6 +1051,10 @@ impl Workspace {
             }
             tab.conflict = true;
         }
-        cx.notify();
+        if changed {
+            self.refresh_outline(cx);
+            self.results_changed = true;
+            cx.notify();
+        }
     }
 }

@@ -396,6 +396,24 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
                             .count()
                             <= 3
                     );
+                    if n % 120 == 0 {
+                        let editor = s.current().unwrap().editor().clone();
+                        for body in ["edited", "fixture"] {
+                            editor.update(cx, |e, cx| {
+                                e.replace_ranges([(0..e.value().len(), body)], w, cx)
+                            });
+                            s.tabs[s.active.unwrap()].refresh_dirty(cx);
+                            s.action(Save, w, cx);
+                            assert_eq!(
+                                fs::read_to_string(&s.current().unwrap().path).unwrap(),
+                                body
+                            );
+                        }
+                        println!(
+                            "soak heartbeat switches={n} seconds={}",
+                            start.elapsed().as_secs()
+                        );
+                    }
                     if n % 20 == 0 {
                         s.action(Files, w, cx)
                     }
@@ -414,4 +432,284 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
         }
     })
     .detach();
+}
+
+// scripts/edit_probe.py owns the external writes. No direct calls to check_disk,
+// refresh or filter while waiting for the window to observe an event.
+pub(super) fn edit_test(w: &mut Window, cx: &mut Context<Workspace>) {
+    cx.spawn_in(w, async move |this, cx| {
+        macro_rules! wait_for {
+            ($name:expr,$check:expr) => {{
+                let started = std::time::Instant::now();
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(30))
+                        .await;
+                    if this.update(cx, $check).unwrap() {
+                        break;
+                    }
+                    assert!(started.elapsed().as_secs() < 12, "timeout {}", $name);
+                }
+                println!("observed {} {:?}", $name, started.elapsed());
+            }};
+        }
+        let root = this.update(cx, |s, _| s.roots[0].clone()).unwrap();
+        let file = root.join("outside.txt");
+        wait_for!("watcher", |s, _| !s.watchers.is_empty());
+        println!("fixture {}", root.display());
+        wait_for!("created", |s, _| s.rows.iter().any(|r| r.path == file));
+        this.update_in(cx, |s, w, cx| {
+            s.open(Hit::file(file.clone()), false, w, cx);
+            assert_eq!(s.current().unwrap().body(cx), "alpha\r\n");
+            s.current()
+                .unwrap()
+                .editor()
+                .update(cx, |e, cx| e.insert("本地 ", w, cx));
+        })
+        .unwrap();
+        wait_for!("edit", |s, _| s.current().unwrap().dirty);
+        this.update_in(cx, |s, w, cx| {
+            s.action(Save, w, cx);
+            assert_eq!(fs::read_to_string(&file).unwrap(), "本地 alpha\r\n");
+            assert!(!s.current().unwrap().dirty);
+        })
+        .unwrap();
+        println!("external overwrite");
+        wait_for!("clean update", |s, cx| s.current().unwrap().body(cx)
+            == "bravo\r\n"
+            && !s.current().unwrap().dirty);
+        println!("external atomic");
+        wait_for!("atomic replacement", |s, cx| s.current().unwrap().body(cx)
+            == "delta\r\n");
+        println!("external rename");
+        wait_for!("renamed", |s, _| s.current().unwrap().conflict
+            && s.rows.iter().any(|r| base(&r.path) == "renamed.txt")
+            && !s.rows.iter().any(|r| r.path == file));
+        println!("external recreate");
+        wait_for!("recreated", |s, cx| !s.current().unwrap().conflict
+            && s.current().unwrap().body(cx) == "clean\n");
+        this.update_in(cx, |s, w, cx| {
+            s.current()
+                .unwrap()
+                .editor()
+                .update(cx, |e, cx| e.replace_ranges([(0..5, "local")], w, cx))
+        })
+        .unwrap();
+        wait_for!("same length edit", |s, _| s.current().unwrap().dirty);
+        this.update_in(cx, |s, w, cx| {
+            s.current()
+                .unwrap()
+                .editor()
+                .update(cx, |e, cx| e.replace_ranges([(0..5, "clean")], w, cx))
+        })
+        .unwrap();
+        wait_for!("back at save point", |s, _| !s.current().unwrap().dirty);
+        this.update_in(cx, |s, w, cx| {
+            s.current().unwrap().editor().update(cx, |e, cx| {
+                e.replace_ranges([(0..5, "unique_draft")], w, cx)
+            })
+        })
+        .unwrap();
+        wait_for!("backup", |_, _| disk::draft(&file).is_file());
+        println!("external conflict");
+        wait_for!("conflict", |s, _| s.current().unwrap().conflict);
+        this.update_in(cx, |s, w, cx| {
+            for _ in 0..3 {
+                s.action(Save, w, cx);
+                assert_eq!(fs::read_to_string(&file).unwrap(), "other\n");
+                assert!(s.flush(cx));
+                let i = s.active.take().unwrap();
+                s.tabs[i] = Tab::deferred(Hit::file(file.clone()));
+                s.select(i, w, cx);
+                assert!(s.current().unwrap().conflict);
+                assert_eq!(s.current().unwrap().body(cx), "unique_draft\n");
+            }
+            s.action(CompareDisk, w, cx);
+        })
+        .unwrap();
+        wait_for!("compare", |s, cx| s
+            .preview
+            .as_ref()
+            .is_some_and(|(_, e)| e.read(cx).value().contains("unique_draft")));
+        println!("external delete");
+        wait_for!("deleted dirty", |s, _| s.current().unwrap().stamp.is_none()
+            && !s.rows.iter().any(|r| r.path == file));
+        this.update_in(cx, |s, w, cx| {
+            s.action(Save, w, cx);
+            assert!(!file.exists());
+            assert!(s.flush(cx));
+            let i = s.active.take().unwrap();
+            s.tabs[i] = Tab::deferred(Hit::file(file.clone()));
+            s.select(1, w, cx);
+            s.action(Search, w, cx);
+            s.query
+                .update(cx, |e, cx| e.set_value("unique_draft", w, cx));
+            s.filter(w, cx);
+        })
+        .unwrap();
+        wait_for!("deferred draft", |s, _| !s.busy
+            && s.hits.len() == 1
+            && s.hits[0].path == file);
+        this.update_in(cx, |s, w, cx| {
+            assert!(
+                s.tabs
+                    .iter()
+                    .find(|t| t.path == file)
+                    .unwrap()
+                    .editor
+                    .is_none()
+            );
+            s.query
+                .update(cx, |e, cx| e.set_value("ExternalNeedle", w, cx));
+            s.filter(w, cx);
+        })
+        .unwrap();
+        wait_for!("empty", |s, _| !s.busy && s.hits.is_empty());
+        println!("external nested");
+        wait_for!("nested search add", |s, _| !s.busy && s.hits.len() == 1);
+        println!("external remove_nested");
+        wait_for!("nested search remove", |s, _| !s.busy && s.hits.is_empty());
+        for turn in 0..2 {
+            this.update_in(cx, |s, w, cx| {
+                s.action(Search, w, cx);
+                s.query
+                    .update(cx, |e, cx| e.set_value("re:^markerXYZ$", w, cx));
+                s.replacement
+                    .update(cx, |e, cx| e.set_value("replaced", w, cx));
+                s.filter(w, cx);
+            })
+            .unwrap();
+            wait_for!("both line endings", |s, _| !s.busy && s.hits.len() == 2);
+            this.update_in(cx, |s, w, cx| s.action(Review, w, cx))
+                .unwrap();
+            wait_for!("preview", |s, _| s.mode == Review);
+            this.update_in(cx, |s, w, cx| {
+                if turn == 0 {
+                    s.edits[1].enabled = false;
+                }
+                s.action(ApplyEdits, w, cx);
+                assert_eq!(s.batch.len(), 1 + turn);
+            })
+            .unwrap();
+            this.update_in(cx, |s, w, cx| {
+                s.action(if turn == 0 { UndoBatch } else { SaveBatch }, w, cx);
+                assert!(s.batch.is_empty(), "{}", s.info);
+                for (name, sep) in [("unix.txt", "\n"), ("windows.txt", "\r\n")] {
+                    assert_eq!(
+                        fs::read_to_string(root.join(name)).unwrap(),
+                        format!(
+                            "{}{}",
+                            if turn == 0 { "markerXYZ" } else { "replaced" },
+                            sep
+                        )
+                    );
+                }
+            })
+            .unwrap();
+        }
+        // Measure edits through the real editor and save command, excluding display latency.
+        for size in [4096, 262144, 1048576] {
+            let path = root.join("edit.txt");
+            this.update_in(cx, |s, w, cx| {
+                fs::write(&path, "0123456789abcde\n".repeat(size / 16)).unwrap();
+                s.open(Hit::file(path.clone()), false, w, cx);
+            })
+            .unwrap();
+            let mut edits = vec![];
+            let mut saves = vec![];
+            for n in 0..30 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+                let start = std::time::Instant::now();
+                this.update_in(cx, |s, w, cx| {
+                    s.current()
+                        .unwrap()
+                        .editor()
+                        .update(cx, |e, cx| e.insert("x", w, cx))
+                })
+                .unwrap();
+                edits.push(start.elapsed().as_micros());
+                if n % 3 == 2 {
+                    let start = std::time::Instant::now();
+                    this.update_in(cx, |s, w, cx| {
+                        assert!(s.current().unwrap().dirty);
+                        s.action(Save, w, cx);
+                        assert!(!s.current().unwrap().dirty);
+                    })
+                    .unwrap();
+                    saves.push(start.elapsed().as_micros());
+                    assert_eq!(fs::metadata(&path).unwrap().len() as usize, size + n + 1);
+                }
+            }
+            edits.sort();
+            saves.sort();
+            println!(
+                "edit bytes={size} p50_us={} p95_us={} save_p50_us={} save_p95_us={}",
+                edits[14], edits[28], saves[4], saves[9]
+            );
+            this.update_in(cx, |s, w, cx| s.close(s.active.unwrap(), w, cx))
+                .unwrap();
+        }
+        println!("Folio editing OK");
+        this.update(cx, |_, cx| cx.quit()).unwrap();
+    })
+    .detach()
+}
+
+// Launch with an isolated profile. Only navigation and search commands run here.
+pub(super) fn read_probe(w: &mut Window, cx: &mut Context<Workspace>) {
+    let query = std::env::args_os()
+        .nth(4)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    cx.spawn_in(w, async move |this, cx| {
+        let start=std::time::Instant::now();
+        cx.background_executor().timer(Duration::from_secs(1)).await;
+        let source=this.update_in(cx,|s,w,cx|{
+            let t=s.current().unwrap();
+            let source=t.path.clone();
+            let src=t.body(cx);
+            let (line,body)=src.lines().enumerate().find(|(_,l)|l.contains(&query)).expect("symbol missing");
+            let col=body[..body.find(&query).unwrap()].chars().count();
+            t.editor().update(cx,|e,cx|e.set_cursor_position(Position::new(line as u32,col as u32),w,cx));
+            source
+        }).unwrap();
+        let tail=source.components().rev().take(2).map(|v|v.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        for (mode,all,term) in [
+            (Definition,false,String::new()),(Refs,false,String::new()),(Refs,true,String::new()),
+            (Files,true,format!("{}/{}",tail[1],tail[0])),(Search,false,query.clone()),(Search,true,query.clone()),
+            (Symbols,false,query.clone()),(Symbols,true,query.clone())
+        ]{
+            let started=std::time::Instant::now();
+            println!("start {:?} all={all} {:?}",mode,start.elapsed());
+            this.update_in(cx,|s,w,cx|{
+                s.action(mode,w,cx);
+                if !term.is_empty() || all{
+                    s.search_options.all=all;
+                    s.query.update(cx,|e,cx|e.set_value(term,w,cx));
+                    s.filter(w,cx);
+                }
+            }).unwrap();
+            let mut first=None;
+            loop{
+                cx.background_executor().timer(Duration::from_millis(25)).await;
+                let (busy,more,count,found)=this.update(cx,|s,_|(
+                    s.busy,s.demand.as_ref().is_some_and(|d|d.indexing),s.hits.len(),s.hits.iter().any(|h|h.path==source)
+                )).unwrap();
+                if count>0 && first.is_none(){first=Some(started.elapsed())}
+                if !busy && !more {
+                    println!("end {mode:?} all={all} hits={count} includes_source={found} first={first:?} total={:?}",started.elapsed());
+                    break
+                }
+                assert!(started.elapsed().as_secs()<240,"probe timeout {mode:?}");
+            }
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+        }
+        this.update_in(cx,|s,w,cx|s.action(Explorer,w,cx)).unwrap();
+        println!("idle {:?}",start.elapsed());
+        cx.background_executor().timer(Duration::from_secs(30)).await;
+        this.update(cx,|_,cx|cx.quit()).unwrap();
+    }).detach();
 }

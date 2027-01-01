@@ -127,8 +127,86 @@ impl Shell {
         w.prevent_default()
     }
 }
+fn ansi_color(color: vt100::Color) -> Option<Hsla> {
+    let rgb_value = match color {
+        vt100::Color::Default => return None,
+        vt100::Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
+        vt100::Color::Idx(n @ 0..=15) => [
+            0x202124, 0xe46a67, 0x6abe80, 0xe5b962, 0x669bf0, 0xc588df, 0x66c7c2, 0xc2c4ca,
+            0x767e87, 0xff8985, 0x93e6a5, 0xffdb87, 0x92bcff, 0xe3a1ff, 0x8eeae5, 0xffffff,
+        ][n as usize],
+        vt100::Color::Idx(n @ 16..=231) => {
+            let x = n - 16;
+            let v = |n: u8| if n == 0 { 0 } else { 55 + 40 * n };
+            u32::from_be_bytes([0, v(x / 36), v((x / 6) % 6), v(x % 6)])
+        }
+        vt100::Color::Idx(n) => u32::from(8 + 10 * (n - 232)) * 0x010101,
+    };
+    Some(rgb(rgb_value).into())
+}
+fn terminal_line(screen: &vt100::Screen, row: u16, width: u16, fg: Hsla, bg: Hsla) -> StyledText {
+    let mut text = String::new();
+    let mut highlights = vec![];
+    let mut previous = HighlightStyle::default();
+    let mut start = 0;
+    for col in 0..width {
+        let Some(cell) = screen.cell(row, col) else {
+            break;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let (mut color, mut background_color) =
+            (ansi_color(cell.fgcolor()), ansi_color(cell.bgcolor()));
+        if cell.inverse() {
+            (color, background_color) = (
+                Some(background_color.unwrap_or(bg)),
+                Some(color.unwrap_or(fg)),
+            )
+        }
+        let style = HighlightStyle {
+            color,
+            background_color,
+            font_weight: cell.bold().then_some(FontWeight::BOLD),
+            ..Default::default()
+        };
+        if style != previous {
+            if start < text.len() {
+                highlights.push((start..text.len(), previous));
+            }
+            start = text.len();
+            previous = style;
+        }
+        if cell.contents().is_empty() {
+            text.push(' ')
+        } else {
+            text.push_str(cell.contents())
+        }
+    }
+    if start < text.len() {
+        highlights.push((start..text.len(), previous));
+    }
+    StyledText::new(text).with_highlights(highlights)
+}
 impl Render for Shell {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = ((f32::from(w.viewport_size().width) - 24.) / 7.23).clamp(32., 480.) as u16;
+        let height =
+            ((f32::from(w.viewport_size().height) * 0.27 - 10.) / 16.).clamp(5., 36.) as u16;
+        if self.parser.screen().size() != (height.try_into().unwrap(), width.try_into().unwrap())
+            && self
+                ._pty
+                .resize(PtySize {
+                    rows: height,
+                    cols: width,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .is_ok()
+        {
+            self.parser
+                .set_size(height.try_into().unwrap(), width.try_into().unwrap());
+        }
         let screen = self.parser.screen();
         let (r, c) = screen.cursor_position();
         div()
@@ -152,7 +230,7 @@ impl Render for Shell {
                 cx.notify();
             }))
             .relative()
-            .h(px(202.))
+            .h(px(height as f32 * 16. + 10.))
             .flex_shrink_0()
             .overflow_x_scroll()
             .border_t_1()
@@ -162,11 +240,15 @@ impl Render for Shell {
             .line_height(px(16.))
             .pt(px(5.))
             .pl(px(12.))
-            .children(
-                screen
-                    .rows(0, WIDTH)
-                    .map(|line| div().h(px(16.)).whitespace_nowrap().child(line)),
-            )
+            .children((0..height).map(|line| {
+                div().h(px(16.)).whitespace_nowrap().child(terminal_line(
+                    screen,
+                    line,
+                    width,
+                    cx.theme().foreground,
+                    cx.theme().background,
+                ))
+            }))
             .when(
                 self.focus.is_focused(w) && screen.scrollback() == 0 && !self.done,
                 |d| {

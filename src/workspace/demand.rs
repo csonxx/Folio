@@ -4,11 +4,14 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 pub(super) struct Demand {
+    #[cfg(target_os = "linux")]
+    watchers: Vec<notify::RecommendedWatcher>,
     pub scope: Option<PathBuf>,
     pub paths: Vec<Arc<Vec<PathBuf>>>,
     pub progress: Option<(usize, usize)>,
     pub indexing: bool,
     pub indexed: bool,
+    prefix: Option<String>,
     cancel: Arc<AtomicBool>,
 }
 impl Drop for Demand {
@@ -90,7 +93,9 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let index = matches!(self.mode, Symbols | Refs);
+        // References can scan the originating language without building a
+        // workspace-wide symbol database. Reuse postings when already ready.
+        let index = self.mode == Symbols;
         if self.roots.is_empty() {
             return true;
         }
@@ -118,27 +123,51 @@ impl Workspace {
         if self.demand.is_none() {
             let cancel = Arc::new(AtomicBool::new(false));
             self.demand = Some(Demand {
+                #[cfg(target_os = "linux")]
+                watchers: Vec::new(),
                 scope: scope.clone(),
                 paths: vec![],
                 progress: None,
                 indexing: false,
                 indexed: false,
+                prefix: None,
                 cancel: cancel.clone(),
             });
             cx.spawn_in(w, async move |this, cx| {
                 let flag = cancel.clone();
-                let paths = cx
+                #[cfg(target_os = "linux")]
+                let tx = this.update(cx, |s, _| s.events.clone()).unwrap();
+                let (paths, extra) = cx
                     .background_executor()
                     .spawn(async move {
                         let mut paths = vec![];
+                        #[allow(unused_mut)]
+                        let mut extra: Vec<notify::RecommendedWatcher> = vec![];
                         for root in roots {
                             if flag.load(Relaxed) {
                                 break;
                             }
                             let dir = scope.as_deref().unwrap_or(&root);
+                            #[cfg(target_os = "linux")]
+                            {
+                                let mut folders = vec![dir.to_owned()];
+                                let found = scan_until(dir, Some(&mut folders), &flag);
+                                if !flag.load(Relaxed) {
+                                    match Self::watch(
+                                        &root,
+                                        &folders.into_iter().collect(),
+                                        tx.clone(),
+                                    ) {
+                                        Ok(w) => extra.push(w),
+                                        Err(err) => eprintln!("Folio search watcher: {err}"),
+                                    }
+                                }
+                                paths.push(Arc::new(found));
+                            }
+                            #[cfg(not(target_os = "linux"))]
                             paths.push(Arc::new(scan_until(dir, None, &flag)));
                         }
-                        paths
+                        (paths, extra)
                     })
                     .await;
                 let _ = this.update_in(cx, |s, w, cx| {
@@ -153,6 +182,12 @@ impl Workspace {
                             paths.iter().map(|ps| ps.len()).sum::<usize>()
                         );
                     }
+                    #[cfg(target_os = "linux")]
+                    {
+                        d.watchers = extra;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    drop(extra);
                     d.paths = paths;
                     s.filter(w, cx);
                 });
@@ -164,17 +199,36 @@ impl Workspace {
         if d.paths.is_empty() {
             return false;
         }
+        let query = self.query.read(cx).value();
+        let needle = query.rsplit(['.', '/']).next().unwrap_or("");
+        let targeted = index && d.paths.iter().map(|v| v.len()).sum::<usize>() > 2048;
+        if targeted
+            && d.prefix
+                .as_ref()
+                .is_some_and(|p| !needle.starts_with(p) || (d.indexing && p != needle))
+        {
+            d.cancel.store(true, Relaxed);
+            d.cancel = Arc::new(AtomicBool::new(false));
+            d.indexed = false;
+            d.indexing = false;
+            d.progress = None;
+        }
         if !index || d.indexed {
             return true;
         }
         if !d.indexing {
             d.indexing = true;
+            d.prefix = targeted.then(|| needle.to_string());
+            let prefix = d.prefix.clone();
             let paths = d.paths.clone();
             let cancel = d.cancel.clone();
             let (sender, updates) = async_channel::unbounded();
             let flag = cancel.clone();
             let (result, finished) = async_channel::bounded(1);
             std::thread::spawn(move || {
+                if prefix.is_some() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
                 let update = || -> anyhow::Result<()> {
                     for (root, paths) in roots.iter().zip(&paths) {
                         if flag.load(Relaxed) {
@@ -182,13 +236,21 @@ impl Workspace {
                         }
                         let dir = scope.as_deref().unwrap_or(root);
                         let mut idx = Index::open(root)?;
-                        idx.reconcile(paths, Some(dir), &flag, |done, total| {
-                            let _ = sender.try_send((done, total));
-                        })?;
+                        idx.reconcile_query(
+                            paths,
+                            Some(dir),
+                            &flag,
+                            prefix.as_deref(),
+                            |done, total| {
+                                let _ = sender.try_send((done, total));
+                            },
+                        )?;
                     }
                     Ok(())
                 };
-                let _ = result.try_send(update());
+                let outcome = update();
+                release_pages();
+                let _ = result.try_send(outcome);
             });
             cx.spawn_in(w, async move |this, cx| {
                 while let Ok((done, total)) = updates.recv().await {
@@ -197,11 +259,8 @@ impl Workspace {
                     }
                     let _ = this.update_in(cx, |s, w, cx| {
                         let Some(d) = s.demand.as_mut() else { return };
-                        let first = d.progress.is_none();
                         d.progress = Some((done, total));
-                        if (s.mode == Refs && first)
-                            || (s.mode == Symbols && !s.busy && s.hits.is_empty() && done > 0)
-                        {
+                        if s.mode == Symbols && !s.busy && s.hits.is_empty() && done > 0 {
                             s.filter(w, cx);
                         }
                         cx.notify();
@@ -213,7 +272,7 @@ impl Workspace {
                         return;
                     }
                     let Some(d) = s.demand.as_mut() else { return };
-                    let queried = d.progress.take().is_some();
+                    d.progress = None;
                     d.indexing = false;
                     match outcome {
                         Ok(()) => {
@@ -221,7 +280,7 @@ impl Workspace {
                             if std::env::var_os("FOLIO_METRICS").is_some() {
                                 eprintln!("folio.index")
                             }
-                            if s.mode == Symbols || (s.mode == Refs && !queried) {
+                            if s.mode == Symbols {
                                 s.filter(w, cx)
                             }
                         }
@@ -235,7 +294,6 @@ impl Workspace {
             })
             .detach();
         }
-        // A cold reference lookup can stream from disk while postings are built.
-        self.mode == Symbols || d.progress.is_some()
+        true
     }
 }

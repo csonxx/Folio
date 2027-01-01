@@ -22,6 +22,14 @@ macro_rules! messages {
     }
 }
 messages! {
+DockSearch=>["Dock or expand search","停靠或展开搜索","停靠或展開搜尋","ยึดหรือขยายการค้นหา","Закрепить или раскрыть поиск","Acoplar o ampliar búsqueda","Ancrer ou agrandir la recherche","Suche andocken oder vergrößern"];
+CompareDisk=>["Compare with disk","比较磁盘版本","比較磁碟版本","เทียบกับดิสก์","Сравнить с диском","Comparar con disco","Comparer au disque","Mit Datei vergleichen"];
+Missing=>["File removed or moved · Your copy is still open","文件已删除或移走，当前内容仍保留","檔案已刪除或移走，仍保留目前內容","ไฟล์ถูกลบหรือย้าย ยังมีสำเนาอยู่","Файл удалён или перемещён. Копия открыта","Archivo eliminado o movido. La copia sigue abierta","Fichier supprimé ou déplacé. Copie ouverte","Datei gelöscht oder verschoben. Kopie geöffnet"];
+SaveBatch=>["Save replacements","保存本批替换","儲存這批取代","บันทึกการแทนที่","Сохранить замены","Guardar reemplazos","Enregistrer les remplacements","Ersetzungen speichern"];
+UndoBatch=>["Undo replacements","撤回本批替换","還原這批取代","เลิกทำการแทนที่","Отменить замены","Deshacer reemplazos","Annuler les remplacements","Ersetzungen rückgängig"];
+ReplacePanel=>["Replace","替换","取代","แทนที่","Заменить","Reemplazar","Remplacer","Ersetzen"];
+CloseOthers=>["Close other clean tabs","关闭其他未修改标签","關閉其他未修改分頁","ปิดแท็บอื่นที่ไม่แก้ไข","Закрыть другие без изменений","Cerrar otras sin cambios","Fermer les autres sans modifications","Andere unveränderte Tabs schließen"];
+CloseRight=>["Close clean tabs to the right","关闭右侧未修改标签","關閉右側未修改分頁","ปิดแท็บด้านขวาที่ไม่แก้ไข","Закрыть справа без изменений","Cerrar sin cambios a la derecha","Fermer à droite sans modifications","Unveränderte Tabs rechts schließen"];
 DiscardClose=>["Discard changes", "放弃修改", "放棄修改", "ละทิ้งการแก้ไข", "Отменить изменения", "Descartar cambios", "Abandonner les modifications", "Änderungen verwerfen"];
 NextMatch=>["Next result", "下一条", "下一筆", "ผลถัดไป", "Далее", "Siguiente", "Suivant", "Weiter"];
 PrevMatch=>["Previous result", "上一条", "上一筆", "ผลก่อนหน้า", "Назад", "Anterior", "Précédent", "Zurück"];

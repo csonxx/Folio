@@ -15,6 +15,21 @@ use tree_sitter::{Language, Node, Parser};
 mod go;
 mod imports;
 
+// Large parse trees and temporary search buffers can otherwise stay resident
+// in Apple's allocator long after the worker has finished.
+pub fn release_pages() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: The documented null zone visits all zones. 0 requests maximum release.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+}
+
 pub static DATA_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 pub fn home() -> PathBuf {
     if let Some(dir) = DATA_OVERRIDE.get() {
@@ -312,6 +327,15 @@ pub fn subtree<'a>(paths: &'a [PathBuf], scope: Option<&Path>) -> &'a [PathBuf] 
     &tail[..tail.partition_point(|p| p.starts_with(dir))]
 }
 
+pub fn checkout(path: &Path, root: &Path) -> PathBuf {
+    path.ancestors()
+        .skip(1)
+        .take_while(|p| p.starts_with(root))
+        .find(|p| p.join(".git").exists())
+        .map(Path::to_owned)
+        .unwrap_or_else(|| project(path, root))
+}
+
 pub fn project(path: &Path, root: &Path) -> PathBuf {
     path.ancestors()
         .skip(1)
@@ -356,8 +380,8 @@ fn walker(root: &Path, multi: bool) -> ignore::WalkBuilder {
             if skip(p) {
                 return false;
             }
-            if multi && e.depth() == 1 && e.file_type().is_some_and(|t| t.is_dir()) {
-                if copy_folder(p) {
+            if multi && e.file_type().is_some_and(|t| t.is_dir()) {
+                if e.depth() == 1 && copy_folder(p) {
                     return false;
                 }
                 if p.join(".git").is_file()
@@ -465,7 +489,7 @@ impl Index {
             root: root.into(),
         })
     }
-    fn current(&self, path: &Path) -> bool {
+    pub fn current(&self, path: &Path) -> bool {
         let Some((time, size)) = stamp(path) else {
             return false;
         };
@@ -514,8 +538,29 @@ impl Index {
         paths: &[PathBuf],
         scope: Option<&Path>,
         cancel: &AtomicBool,
+        progress: impl FnMut(usize, usize),
+    ) -> Result<usize> {
+        self.reconcile_query(paths, scope, cancel, None, progress)
+    }
+
+    // For a cold interactive symbol query, parse only files containing the
+    // requested prefix. Unmatched files never receive a false "current" stamp.
+    pub fn reconcile_query(
+        &mut self,
+        paths: &[PathBuf],
+        scope: Option<&Path>,
+        cancel: &AtomicBool,
+        prefix: Option<&str>,
         mut progress: impl FnMut(usize, usize),
     ) -> Result<usize> {
+        let filter = prefix
+            .filter(|q| !q.is_empty())
+            .map(|q| {
+                regex::RegexBuilder::new(&regex::escape(q))
+                    .case_insensitive(true)
+                    .build()
+            })
+            .transpose()?;
         static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
         if cancel.load(Relaxed) {
@@ -583,25 +628,32 @@ impl Index {
         self.conn
             .execute_batch("PRAGMA cache_size=-16384; PRAGMA wal_autocheckpoint=8192;")?;
         let jobs = jobs.into_iter();
-        let (send, receive) = std::sync::mpsc::sync_channel(8);
+        let (send, receive) = std::sync::mpsc::sync_channel(2);
         let queue = std::sync::Mutex::new(jobs);
-        let workers = total.min(std::thread::available_parallelism().map_or(2, |n| n.get().min(6)));
+        let workers = if total > 512 { 1 } else { 2.min(total) };
         std::thread::scope(|scope| -> Result<()> {
             for _ in 0..workers {
                 let queue = &queue;
                 let tx = send.clone();
+                let filter = filter.clone();
                 scope.spawn(move || {
                     loop {
                         let Some((path, rel, t, size, id)) = queue.lock().unwrap().next() else {
                             break;
                         };
-                        let data = fs::read_to_string(path).ok().map(|s| {
-                            if bundled(path, &s) {
-                                (vec![], String::new())
-                            } else {
-                                (declarations(language(path), Path::new(""), &s), s)
-                            }
-                        });
+                        if cancel.load(Relaxed) {
+                            break;
+                        }
+                        let data = fs::read_to_string(path)
+                            .ok()
+                            .filter(|s| filter.as_ref().is_none_or(|r| r.is_match(s)))
+                            .map(|s| {
+                                if bundled(path, &s) {
+                                    (vec![], String::new())
+                                } else {
+                                    (declarations(language(path), Path::new(""), &s), s)
+                                }
+                            });
                         if tx.send((rel, t, size, id, data)).is_err() {
                             break;
                         }
@@ -638,7 +690,12 @@ impl Index {
                             remove(id)?;
                             continue;
                         }
-                        let (rel, t, size, id, data) = receive.recv()?;
+                        let Ok((rel, t, size, id, data)) = receive.recv() else {
+                            if cancel.load(Relaxed) {
+                                return Ok(());
+                            }
+                            anyhow::bail!("Index worker interrupted");
+                        };
                         if let Some(id) = id {
                             remove(id)?;
                         }
@@ -653,10 +710,45 @@ impl Index {
                 }
                 tx.commit()?;
                 progress(done, total);
+                if total > 512 && done % 2048 == 0 {
+                    release_pages();
+                }
             }
             Ok(())
         })?;
         Ok(total)
+    }
+    // Postings are only authoritative for the exact file version in the index.
+    // Re-read new and stale files, including files modified outside the editor.
+    pub fn reference_inputs(
+        &self,
+        name: &str,
+        paths: &mut Vec<&Path>,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let hits = self
+            .candidates(name)?
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        let mut lookup = self
+            .conn
+            .prepare_cached("SELECT mtime,size FROM files WHERE path=?")?;
+        paths.retain(|p| {
+            if cancel.load(Relaxed) {
+                return false;
+            }
+            let Ok(rel) = p.strip_prefix(&self.root) else {
+                return true;
+            };
+            if hits.contains(*p) {
+                return true;
+            }
+            let row = lookup.query_row([db_path(&rel.to_string_lossy())], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            });
+            !row.is_ok_and(|v| stamp(p) == Some(v))
+        });
+        Ok(())
     }
     pub fn candidates(&self, name: &str) -> Result<Vec<PathBuf>> {
         let mut stmt = self.conn.prepare(
@@ -817,6 +909,11 @@ pub fn resolve_definition(
     if name.is_empty() {
         return Ok(vec![]);
     }
+    if language(path) == "go" && !src[..start].trim_end().ends_with('.') {
+        if let Some(hit) = go::local_binding(path, src, start, name) {
+            return Ok(vec![hit]);
+        }
+    }
     if language(path) == "go" && src[..start].trim_end().ends_with('.') {
         if let Some(found) = go::resolve(path, src, start, name, indices) {
             return Ok(found);
@@ -933,6 +1030,7 @@ impl SearchOptions {
         }
         Ok(regex::RegexBuilder::new(&pattern)
             .multi_line(true)
+            .crlf(true)
             .case_insensitive(!refs && !self.sensitive && !query.starts_with("re:"))
             .build()?)
     }
@@ -971,32 +1069,51 @@ impl SearchOptions {
                 let (next, count, paths) = (&next, &count, &paths);
                 let re = re.clone();
                 scope.spawn(move || {
+                    use std::io::Read;
+                    let mut bytes = Vec::new();
                     while !cancel.load(Relaxed) && count.load(Relaxed) < limit {
                         let Some(&path) = paths.get(next.fetch_add(1, Relaxed)) else {
                             break;
                         };
-                        let owned;
-                        let mut out = if !buffers.contains_key(path)
-                            && fs::metadata(path).is_ok_and(|m| m.len() > 8 * 1024 * 1024)
-                        {
-                            if refs {
+                        let mut out = if let Some(s) = buffers.get(path) {
+                            match_file(path, s, &re, query, refs, limit)
+                        } else {
+                            let Ok(mut file) = fs::File::open(path) else {
+                                continue;
+                            };
+                            let Ok(meta) = file.metadata() else { continue };
+                            if !meta.is_file() {
                                 continue;
                             }
-                            large_matches(path, &re, limit, cancel).unwrap_or_default()
-                        } else {
-                            let s = if let Some(s) = buffers.get(path) {
-                                s.as_str()
+                            if meta.len() > 8 * 1024 * 1024 {
+                                if refs {
+                                    continue;
+                                }
+                                large_matches(file, path, &re, limit, cancel).unwrap_or_default()
                             } else {
-                                let Ok(body) = fs::read_to_string(path) else {
+                                bytes.clear();
+                                if meta.len() > 128 * 1024
+                                    && ((&mut file).take(8192).read_to_end(&mut bytes).is_err()
+                                        || bytes.contains(&0))
+                                {
+                                    continue;
+                                }
+                                if file
+                                    .take(8 * 1024 * 1024 + 1)
+                                    .read_to_end(&mut bytes)
+                                    .is_err()
+                                    || bytes.contains(&0)
+                                {
+                                    continue;
+                                }
+                                let Ok(s) = std::str::from_utf8(&bytes) else {
                                     continue;
                                 };
-                                owned = body;
-                                &owned
-                            };
-                            if s.contains('\0') || !re.is_match(s) || (refs && bundled(path, s)) {
-                                continue;
+                                if !re.is_match(s) || (refs && bundled(path, s)) {
+                                    continue;
+                                }
+                                match_file(path, s, &re, query, refs, limit)
                             }
-                            match_file(path, s, &re, query, refs, limit)
                         };
                         if !out.is_empty() {
                             let used = count.fetch_add(out.len(), Relaxed);
@@ -1025,22 +1142,56 @@ impl SearchOptions {
                 emit(chunk)
             }
         });
+        if paths.len() > 1000 {
+            release_pages();
+        }
         Ok(())
     }
 }
 // Stream large text. Bound memory even on a minified single line.
 fn large_matches(
+    input: fs::File,
     path: &Path,
     re: &regex::Regex,
     limit: usize,
     cancel: &AtomicBool,
 ) -> Result<Vec<Hit>> {
     use std::io::{BufRead, BufReader, Read};
-    let mut file = BufReader::with_capacity(128 * 1024, fs::File::open(path)?);
+    let mut file = BufReader::with_capacity(256 * 1024, input);
     let mut buf = vec![];
     let mut out = vec![];
     let (mut line, mut offset, mut matched) = (0, 0, false);
     while !cancel.load(Relaxed) && out.len() < limit {
+        if buf.is_empty() {
+            let block = file.fill_buf()?;
+            if block.contains(&0) {
+                return Ok(vec![]);
+            }
+            if let Some(end) = block.iter().rposition(|&b| b == b'\n')
+                && let Ok(text) = std::str::from_utf8(&block[..=end])
+            {
+                if re.is_match(text) {
+                    for (n, body) in text.lines().enumerate() {
+                        if let Some(m) = re.find(body) {
+                            let begin = body.ceil_char_boundary(m.start().saturating_sub(55));
+                            out.push(Hit {
+                                path: path.to_owned(),
+                                line: line + n,
+                                col: m.start(),
+                                label: body[begin..].trim().chars().take(150).collect(),
+                                detail: String::new(),
+                            });
+                            if out.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+                line += text.lines().count();
+                file.consume(end + 1);
+                continue;
+            }
+        }
         let n = (&mut file).take(1024 * 1024).read_until(b'\n', &mut buf)?;
         if n == 0 {
             break;
@@ -1569,4 +1720,77 @@ mod workspace_tests {
         assert_eq!((hits[0].line, hits[0].col), (2, 4));
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn worktree_scope_and_index_refresh() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    for dir in ["app/.git", "app/sub", "extra/.git", "copies/app"] {
+        fs::create_dir_all(root.join(dir))?;
+    }
+    fs::write(
+        root.join("copies/app/.git"),
+        "gitdir: /repo/.git/worktrees/app2",
+    )?;
+    fs::write(root.join("copies/app/test.go"), "package copy")?;
+    fs::write(root.join("app/sub/go.mod"), "module sub")?;
+    let p = root.join("app/sub/a.go");
+    fs::write(&p, "package sub")?;
+    assert_eq!(checkout(&p, root), root.join("app"));
+    assert!(!files(root).contains(&root.join("copies/app/test.go")));
+    let mut idx = Index::open(root)?;
+    idx.sync(&files(root))?;
+    let mut inputs = vec![p.as_path()];
+    idx.reference_inputs("Added", &mut inputs, &AtomicBool::new(false))?;
+    assert!(inputs.is_empty());
+    fs::write(&p, "package sub\nfunc F(){Added()}")?;
+    inputs.push(&p);
+    idx.reference_inputs("Added", &mut inputs, &AtomicBool::new(false))?;
+    assert_eq!(inputs.len(), 1);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn partial_prefix_never_marks_other_files_current() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let a = root.join("a.go");
+    let b = root.join("b.go");
+    fs::write(&a, "package p\nfunc One(){}")?;
+    fs::write(&b, "package p\nfunc Two(){}")?;
+    let mut index = Index::open(root)?;
+    let paths = files(root);
+    let flag = AtomicBool::new(false);
+    index.reconcile_query(&paths, Some(root), &flag, Some("one"), |_, _| {})?;
+    assert!(index.current(&a) && !index.current(&b));
+    fs::write(&a, "package p\nfunc Third(){}")?;
+    index.reconcile_query(&paths, Some(root), &flag, Some("Two"), |_, _| {})?;
+    assert!(index.find("One", true)?.is_empty());
+    assert_eq!(index.find("Two", true)?.len(), 1);
+    index.sync(&paths)?;
+    assert_eq!(index.find("Third", true)?.len(), 1);
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn crlf_in_streamed_text() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let file = tmp.path().join("data.log");
+    fs::write(
+        &file,
+        format!(
+            "{}marker\r\n{}marker\r\n",
+            "row\r\n".repeat(1000000),
+            "行\r\n".repeat(1000000)
+        ),
+    )?;
+    let found = search(&[file], "re:^marker$", false, &AtomicBool::new(false))?;
+    assert_eq!(
+        found.iter().map(|h| h.line).collect::<Vec<_>>(),
+        [1000000, 2000001]
+    );
+    Ok(())
 }

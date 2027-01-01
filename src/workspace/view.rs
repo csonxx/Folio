@@ -59,6 +59,7 @@ fn result_text(label: String, query: &str, mode: Msg, light: bool) -> StyledText
 
 use super::commands::*;
 use super::*;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme,
     input::{Editor, Input},
@@ -184,7 +185,12 @@ impl Workspace {
                     WholeWord => opt.whole = !opt.whole,
                     RegexMode => opt.regex = !opt.regex,
                     Functions => s.functions_only = !s.functions_only,
-                    _ => opt.all = !opt.all,
+                    _ => {
+                        opt.all = !opt.all;
+                        if s.mode == Search {
+                            s.text_all = opt.all;
+                        }
+                    }
                 }
                 s.filter(w, cx)
             }))
@@ -251,7 +257,9 @@ impl Workspace {
                             ),
                     )
                     .when(mode == Search, |d| {
-                        d.child(self.button(PrevMatch, "arrow-up", cx))
+                        d.child(self.button(DockSearch, "panel-left", cx))
+                            .child(self.button(ReplacePanel, "replace", cx))
+                            .child(self.button(PrevMatch, "arrow-up", cx))
                             .child(self.button(NextMatch, "arrow-down", cx))
                             .child(self.button(History, "clock", cx))
                     })
@@ -317,14 +325,16 @@ impl Workspace {
             })
             .when(mode == Search, |d| {
                 d.child(div().px_2().pb_1().child(Input::new(&self.pattern)))
-                    .child(
-                        row()
-                            .px_2()
-                            .pb_2()
-                            .gap_1()
-                            .child(div().flex_1().child(Input::new(&self.replacement)))
-                            .child(self.button(Review, "replace", cx)),
-                    )
+                    .when(self.show_replace, |d| {
+                        d.child(
+                            row()
+                                .px_2()
+                                .pb_2()
+                                .gap_1()
+                                .child(div().flex_1().child(Input::new(&self.replacement)))
+                                .child(self.button(Review, "file-diff", cx)),
+                        )
+                    })
             })
             .when(matches!(mode, Search | Files | Symbols | Refs), |d| {
                 let opt = self.search_options;
@@ -387,7 +397,11 @@ impl Workspace {
                         .bg(rgb(0xb74215))
                         .text_color(rgb(0xffffff))
                         .cursor_pointer()
-                        .child(self.t(ApplyEdits))
+                        .child(format!(
+                            "{} · {}",
+                            self.t(ApplyEdits),
+                            self.edits.iter().filter(|e| e.enabled).count()
+                        ))
                         .on_click(cx.listener(|s, _, w, cx| s.action(ApplyEdits, w, cx))),
                 )
             })
@@ -452,8 +466,7 @@ impl Workspace {
                                             if mode == Search {
                                                 if first {
                                                     format!(
-                                                        "{} · {}  ·  {}",
-                                                        base(&h.path),
+                                                        "{}  ·  {}",
                                                         s.grouped
                                                             .iter()
                                                             .filter(|v| v.path == h.path)
@@ -461,7 +474,7 @@ impl Workspace {
                                                         rel
                                                     )
                                                 } else {
-                                                    format!("{}  ·  {}", h.line + 1, base(&h.path))
+                                                    base(&h.path).to_owned()
                                                 }
                                             } else {
                                                 format!(
@@ -490,6 +503,34 @@ impl Workspace {
                                                 d.bg(rgb(bg))
                                                     .border_l_2()
                                                     .border_color(rgb(0xff743f))
+                                            })
+                                            .when(mode == Review, |d| {
+                                                d.child(
+                                                    row()
+                                                        .id(("include", i))
+                                                        .w(px(25.))
+                                                        .h_full()
+                                                        .child(
+                                                            if s.edits
+                                                                .get(i)
+                                                                .is_some_and(|e| e.enabled)
+                                                            {
+                                                                "☑"
+                                                            } else {
+                                                                "☐"
+                                                            },
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |s, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if let Some(e) = s.edits.get_mut(i)
+                                                                {
+                                                                    e.enabled = !e.enabled;
+                                                                }
+                                                                cx.notify()
+                                                            },
+                                                        )),
+                                                )
                                             })
                                             .when(first, |d| {
                                                 let path = h.path.clone();
@@ -678,6 +719,19 @@ impl Workspace {
                 ),
         )
     }
+    fn text_action(&self, m: Msg, cx: &Context<Self>) -> impl IntoElement {
+        row()
+            .id(("text-action", m as usize))
+            .px_2()
+            .h(px(24.))
+            .rounded_sm()
+            .cursor_pointer()
+            .text_size(px(12.))
+            .bg(rgba(0x88888820))
+            .hover(|d| d.bg(rgba(0x88888848)))
+            .child(self.t(m))
+            .on_click(cx.listener(move |s, _, w, cx| s.action(m, w, cx)))
+    }
     fn pane(&self, i: usize, cx: &Context<Self>) -> impl IntoElement {
         let t = &self.tabs[i];
         let rel = if disk::scratch(&t.path) {
@@ -709,6 +763,33 @@ impl Workspace {
                     })
                     .child(div().truncate().child(rel)),
             )
+            .when(t.conflict && self.active == Some(i), |d| {
+                let missing = t.stamp.is_none();
+                d.child(
+                    col()
+                        .flex_shrink_0()
+                        .bg(rgba(0xef84371c))
+                        .px_3()
+                        .py_1()
+                        .gap_1()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .child(self.t(if missing { Missing } else { Conflict })),
+                        )
+                        .child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .when(!missing && !t.large, |r| {
+                                    r.child(self.text_action(CompareDisk, cx))
+                                })
+                                .when(!t.large, |r| r.child(self.text_action(SaveAs, cx)))
+                                .when(!missing, |r| r.child(self.text_action(Discard, cx))),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id(("buffer", i))
@@ -741,6 +822,9 @@ impl Workspace {
                     .h_full()
                     .overflow_x_scroll()
                     .children(self.tabs.iter().enumerate().map(|(i, t)| {
+                        let path = t.path.clone();
+                        let owner = cx.weak_entity();
+                        let lang = self.lang;
                         row()
                             .id(("tab", i))
                             .gap_2()
@@ -795,6 +879,34 @@ impl Workspace {
                                     })),
                             )
                             .on_click(cx.listener(move |s, _, w, cx| s.select(i, w, cx)))
+                            .context_menu(move |menu, _, _| {
+                                let entry = |m: Msg| {
+                                    let path = path.clone();
+                                    let owner = owner.clone();
+                                    PopupMenuItem::new(m.get(lang)).on_click(move |_, w, cx| {
+                                        let path = path.clone();
+                                        let owner = owner.clone();
+                                        w.defer(cx, move |w, cx| {
+                                            let _ = owner.update(cx, |s, cx| {
+                                                if let Some(idx) =
+                                                    s.tabs.iter().position(|t| t.path == path)
+                                                {
+                                                    s.select(idx, w, cx);
+                                                    if s.current().is_some_and(|t| t.path == path) {
+                                                        s.action(m, w, cx)
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    })
+                                };
+                                menu.item(entry(PinTab))
+                                    .item(entry(Split))
+                                    .separator()
+                                    .item(entry(Close))
+                                    .item(entry(CloseOthers))
+                                    .item(entry(CloseRight))
+                            })
                     })),
             )
             .child(self.button(PinTab, "bookmark", cx))
@@ -805,7 +917,8 @@ impl Workspace {
 }
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let floating = self.sidebar && picker(self.mode);
+        let floating =
+            self.sidebar && (picker(self.mode) || (self.mode == Search && !self.dock_search));
         let bottom = self.sidebar && matches!(self.mode, Refs | FindRefs);
         let width = f32::from(w.viewport_size().width);
         let height = f32::from(w.viewport_size().height);
@@ -858,7 +971,7 @@ impl Render for Workspace {
             ))
             .on_drop(cx.listener(|s, _: &sidebar::Resize, w, cx| {
                 s.resize_side(w.mouse_position().x, w, cx);
-                s.persist(cx)
+                s.persist(cx);
             }))
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 if !commands::intercepted(&e.keystroke) {
@@ -931,6 +1044,22 @@ impl Render for Workspace {
                         main.is_some() || self.mode == Review,
                         |d| {
                             d.when(self.mode != Review, |d| d.child(self.tabs(cx)))
+                                .when(!self.batch.is_empty() && self.mode != Review, |d| {
+                                    d.child(
+                                        row()
+                                            .h(px(34.))
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .gap_2()
+                                            .child(format!(
+                                                "{} · {}",
+                                                self.t(Unsaved),
+                                                self.batch.len()
+                                            ))
+                                            .child(self.text_action(SaveBatch, cx))
+                                            .child(self.text_action(UndoBatch, cx)),
+                                    )
+                                })
                                 .child(
                                     row()
                                         .flex_1()
