@@ -1,5 +1,21 @@
 use super::*;
 use gpui::ScrollStrategy;
+const SETTINGS: [Msg; 14] = [
+    Language,
+    Theme,
+    Compact,
+    WrapLines,
+    Numbers,
+    Guides,
+    FormatSave,
+    Retention,
+    EditKeys,
+    Prefs,
+    AllHistory,
+    ClearHistory,
+    Actions,
+    Commands,
+];
 
 pub(super) fn intercepted(k: &Keystroke) -> bool {
     let primary = if cfg!(target_os = "macos") {
@@ -91,6 +107,9 @@ impl Workspace {
         let q = query.to_lowercase();
         self.snippet.clear();
         self.grouped.clear();
+        if mode != Search {
+            self.skipped.clear();
+        }
         let repeat = matches!(mode, Search | Files | Symbols | Refs)
             && self
                 .last_query
@@ -102,6 +121,7 @@ impl Workspace {
             }
         } else {
             self.anchor = None;
+            self.skipped.clear();
             self.scroll = UniformListScrollHandle::new();
             self.collapsed.clear();
         }
@@ -121,15 +141,38 @@ impl Workspace {
         } else {
             None
         };
-        let scope = if tab_filter.is_some() {
+        let area = if mode == Search {
+            TextQuery::parse(&query).area
+        } else {
             None
-        } else if mode == Definition {
+        };
+        let scope = if area == Some("dir") {
+            self.current()
+                .and_then(|t| t.path.parent().map(Path::to_owned))
+        } else if area == Some("checkout") {
+            self.current()
+                .zip(self.root())
+                .map(|(t, r)| checkout(&t.path, &r))
+        } else if area == Some("module") {
+            active.clone()
+        } else if area.is_some() || tab_filter.is_some() {
+            None
+        } else if matches!(mode, Definition | Precise | Impl | FindRefs) {
             active.clone()
         } else if self.search_options.all {
             None
         } else {
             self.scope.clone()
         };
+        if matches!(area, Some("dir" | "module" | "checkout"))
+            && !scope
+                .as_ref()
+                .is_some_and(|p| roots.iter().any(|r| p.starts_with(r)))
+        {
+            self.info = self.t(Msg::Empty).to_owned();
+            cx.notify();
+            return;
+        }
         let metrics = std::env::var_os("FOLIO_METRICS").is_some();
         let start = std::time::Instant::now();
         let need = match mode {
@@ -138,7 +181,7 @@ impl Workspace {
             Refs => self
                 .ref_target
                 .as_ref()
-                .is_some_and(|(name, _)| !name.is_empty()),
+                .is_some_and(|(name, _, _)| !name.is_empty()),
             _ => false,
         };
         if need && tab_filter.is_none() && !self.prepare_search(scope.clone(), w, cx) {
@@ -169,7 +212,10 @@ impl Workspace {
         let recent = self.recent.clone();
         let opened = self.tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
         let mut snapshots = Vec::new();
-        if matches!(mode, Search | Refs | Symbols | Definition) {
+        if matches!(
+            mode,
+            Search | Refs | Symbols | Definition | Precise | FindRefs | Impl
+        ) {
             for t in self
                 .tabs
                 .iter()
@@ -215,7 +261,11 @@ impl Workspace {
                     .filter(|h| h.path.to_string_lossy().to_lowercase().contains(&q))
                     .map(|h| Hit {
                         label: format!("{} · {}", base(&h.path), h.line + 1),
-                        detail: relative_path(&h.path, &roots),
+                        detail: if mode == Marks && !h.detail.is_empty() {
+                            format!("{} · {}", relative_path(&h.path, &roots), h.detail)
+                        } else {
+                            relative_path(&h.path, &roots)
+                        },
                         ..h.clone()
                     })
                     .collect();
@@ -291,7 +341,7 @@ impl Workspace {
                     .collect();
             }
             Settings => {
-                self.hits = [Language, Theme, Compact, Prefs, Actions, Commands]
+                self.hits = SETTINGS
                     .into_iter()
                     .enumerate()
                     .map(|(line, m)| Hit {
@@ -299,6 +349,11 @@ impl Workspace {
                         line,
                         detail: match m {
                             Language => LANGS[self.lang].1.into(),
+                            WrapLines if self.prefs.wrap => "✓".into(),
+                            Numbers if self.prefs.line_numbers => "✓".into(),
+                            Guides if self.prefs.indent_guides => "✓".into(),
+                            Retention => self.prefs.history_days.to_string(),
+                            FormatSave if self.prefs.format_on_save => "✓".into(),
                             Compact if self.tree.compact => "✓".into(),
                             _ => String::new(),
                         },
@@ -379,9 +434,15 @@ impl Workspace {
                 }
             }
             Search | Refs => {
+                let misses = self.misses.clone();
                 let refs = mode == Refs;
+                let receiver = self
+                    .ref_target
+                    .as_ref()
+                    .and_then(|(_, p, r)| Some((p.clone(), r.clone()?)))
+                    .filter(|_| refs);
                 let (term, origin) = if refs {
-                    let Some((term, p)) = self.ref_target.clone() else {
+                    let Some((term, p, _)) = self.ref_target.clone() else {
                         return;
                     };
                     (term, Some(p))
@@ -395,6 +456,7 @@ impl Workspace {
                     cx.notify();
                     return;
                 }
+                let changed_only = area == Some("changed");
                 let options = self.search_options;
                 let glob = self.pattern.read(cx).value().to_string();
                 let indexed = refs
@@ -405,7 +467,7 @@ impl Workspace {
                 cx.spawn_in(w, async move |this, cx| {
                     if !refs {
                         cx.background_executor()
-                            .timer(Duration::from_millis(20))
+                            .timer(Duration::from_millis(12))
                             .await;
                         if !this.update(cx, |s, _| s.seq == seq).unwrap_or(false) {
                             return;
@@ -447,7 +509,40 @@ impl Workspace {
                         }
                         if !refs {
                             let filter = TextQuery::parse(&query);
-                            inputs.retain(|p| filter.matches(p, &roots));
+                            let changed = if changed_only {
+                                let mut changes = HashSet::new();
+                                let mut repos = HashSet::new();
+                                for root in &roots {
+                                    repos.insert(root.clone());
+                                    if !root.join(".git").exists() {
+                                        repos.extend(
+                                            children_at(root, collection(root))
+                                                .0
+                                                .into_iter()
+                                                .filter(|dir| dir.join(".git").exists()),
+                                        );
+                                    }
+                                    if let Some(p) =
+                                        origin.as_deref().filter(|p| p.starts_with(root))
+                                    {
+                                        repos.insert(checkout(p, root));
+                                    }
+                                }
+                                for repo in repos {
+                                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                                        return Ok(());
+                                    }
+                                    changes
+                                        .extend(disk::changes(&repo).into_iter().map(|h| h.path));
+                                }
+                                Some(changes)
+                            } else {
+                                None
+                            };
+                            inputs.retain(|p| {
+                                changed.as_ref().is_none_or(|set| set.contains(*p))
+                                    && filter.matches(p, &roots)
+                            });
                         }
                         if !refs && !glob.trim().is_empty() {
                             let mut builder = ignore::overrides::OverrideBuilder::new("");
@@ -469,18 +564,25 @@ impl Workspace {
                             inputs.retain(|p| unique.insert(*p));
                         }
                         if let Some(origin) = origin {
-                            if let Some(i) = inputs.iter().position(|p| *p == origin) {
+                            if let Some(i) = inputs
+                                .iter()
+                                .position(|p| p.as_os_str() == origin.as_os_str())
+                            {
                                 inputs.swap(0, i);
                             }
                         }
-                        options.search_buffers(
+                        options.search_cached(
                             inputs,
                             &term,
                             refs,
                             &cancelled,
                             &buffers,
                             limit,
-                            |batch| {
+                            Some(&misses),
+                            |mut batch| {
+                                if let Some((p, recv)) = &receiver {
+                                    annotate_receivers(&mut batch, p, recv, &buffers, &cancelled);
+                                }
                                 let _ = send.try_send(batch);
                             },
                         )
@@ -530,6 +632,7 @@ impl Workspace {
                         }
                         s.restore_selection();
                         if let Err(e) = result {
+                            s.grouped.clear();
                             s.error(e)
                         }
                         cx.notify();
@@ -542,6 +645,13 @@ impl Workspace {
             Explorer => {}
             _ => {
                 self.busy = true;
+                let executable = if matches!(mode, Precise | Impl | FindRefs) {
+                    arg.as_ref()
+                        .and_then(|(p, _, _)| self.prefs.language_servers.get(language(p)))
+                        .cloned()
+                } else {
+                    None
+                };
                 cx.spawn_in(w, async move |this, cx| {
                     if matches!(mode, Files | Symbols) {
                         if !this.update(cx, |s, _| s.seq == seq).unwrap_or(false) {
@@ -571,6 +681,7 @@ impl Workspace {
                                 #[cfg(windows)]
                                 let q = q.replace('/', "\\");
                                 let (q, line) = file_location(&q);
+                                let leaf = q.rsplit_once(std::path::MAIN_SEPARATOR).map(|(_, s)| s);
                                 let mut ranked = vec![];
                                 for p in paths
                                     .iter()
@@ -584,13 +695,22 @@ impl Workspace {
                                     if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                                         break;
                                     }
-                                    let name = base(p).to_lowercase();
                                     let original = base(p);
-                                    let score = if q.contains(std::path::MAIN_SEPARATOR) {
-                                        let Some(leaf) = q.rsplit(std::path::MAIN_SEPARATOR).next()
-                                        else {
-                                            continue;
-                                        };
+                                    if let Some(leaf) = leaf
+                                        && original.len() < leaf.len()
+                                        && original.is_ascii()
+                                    {
+                                        continue;
+                                    }
+                                    let name: std::borrow::Cow<'_, str> = if original
+                                        .bytes()
+                                        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+                                    {
+                                        original.into()
+                                    } else {
+                                        original.to_lowercase().into()
+                                    };
+                                    let score = if let Some(leaf) = leaf {
                                         if !name.contains(leaf)
                                             || !relative_path(p, &roots).to_lowercase().contains(q)
                                         {
@@ -719,31 +839,20 @@ impl Workspace {
                                             &indexes,
                                             Some(&cancelled),
                                         )?;
-                                        let name = word(&s, at).0;
-                                        for (path, body) in &buffers {
-                                            if *path == p || language(path) != language(&p) {
-                                                continue;
-                                            }
-                                            let known = hits.iter().any(|h| &h.path == path);
-                                            if known || hits.is_empty() {
-                                                hits.retain(|h| &h.path != path);
-                                                hits.extend(
-                                                    symbols(path, body)
-                                                        .into_iter()
-                                                        .filter(|h| h.label == name),
-                                                )
-                                            }
-                                        }
+                                        navigation::overlay(&p, &s, at, &mut hits, &buffers);
                                         auto = hits.len() == 1 && confident(&p, &s, at, &hits[0]);
                                     }
                                     Imports | Calls => hits = related(&p, &s, at, mode == Imports),
                                     Precise | Impl | FindRefs => {
-                                        hits = crate::lsp::lookup(
+                                        hits = crate::lsp::request(
                                             active.as_deref().or(p.parent()).unwrap(),
                                             &p,
                                             &s,
                                             at,
                                             mode,
+                                            &buffers,
+                                            cancelled.clone(),
+                                            executable.as_deref(),
                                         )?
                                     }
                                     _ => {}
@@ -825,6 +934,9 @@ impl Workspace {
                             name: h.label,
                             current: t.path.clone(),
                             tabs: self.tabs.iter().map(|t| t.location(cx)).collect(),
+                            primary: self.primary.clone(),
+                            back: self.back.clone(),
+                            forward: self.forward.clone(),
                             secondary: self.secondary.clone(),
                         },
                     );
@@ -833,6 +945,14 @@ impl Workspace {
                 self.groups.retain(|g| g.name != h.label);
             } else if let Some(g) = self.groups.iter().find(|g| g.name == h.label).cloned() {
                 let mut target = None;
+                let saved_pane = if g.secondary.as_ref() == Some(&g.current) {
+                    g.primary.as_ref()
+                } else {
+                    g.secondary.as_ref()
+                };
+                let pane = saved_pane
+                    .and_then(|p| g.tabs.iter().find(|h| h.path == *p))
+                    .cloned();
                 for h in g.tabs {
                     if !self.tabs.iter().any(|t| t.path == h.path) {
                         if !h.path.is_file() && !disk::draft(&h.path).is_file() {
@@ -846,16 +966,18 @@ impl Workspace {
                 }
                 self.secondary = None;
                 if let Some(h) = target {
-                    if let Some(p) = g
-                        .secondary
-                        .filter(|p| *p != h.path && self.tabs.iter().any(|t| t.path == *p))
+                    if let Some(other) = pane
+                        .filter(|p| p.path != h.path && self.tabs.iter().any(|t| t.path == p.path))
                     {
-                        self.open(Hit::file(p.clone()), false, w, cx);
+                        let p = other.path.clone();
+                        self.open(other, true, w, cx);
                         if self.current().is_some_and(|t| t.path == p) {
-                            self.secondary = Some(p);
+                            self.secondary = g.secondary;
                         }
                     }
                     self.open(h, true, w, cx);
+                    self.back = g.back;
+                    self.forward = g.forward;
                 } else {
                     self.error(self.t(Msg::Empty));
                 }
@@ -902,11 +1024,7 @@ impl Workspace {
             return;
         }
         if mode == Settings {
-            self.action(
-                [Language, Theme, Compact, Prefs, Actions, Commands][h.line],
-                w,
-                cx,
-            );
+            self.action(SETTINGS[h.line], w, cx);
             if self.mode == Settings {
                 self.filter(w, cx);
             }
@@ -960,6 +1078,7 @@ impl Workspace {
                         }
                         s.restore_selection();
                         if let Err(e) = result {
+                            s.grouped.clear();
                             s.error(e)
                         }
                         let _ = s.events.try_send(dir);
@@ -1044,6 +1163,11 @@ impl Workspace {
             self.secondary = None
         }
         let tab = self.tabs.remove(i);
+        if !disk::scratch(&tab.path) && tab.path.is_file() {
+            self.closed.retain(|h| h.path != tab.path);
+            self.closed.insert(0, tab.location(cx));
+            self.closed.truncate(40);
+        }
         self.refresh_tab_query(cx);
         self.batch.retain(|e| e.path != tab.path);
         if self.transient.as_ref() == Some(&tab.path) {
@@ -1129,6 +1253,9 @@ impl Workspace {
                 match result {
                     Ok(()) => {
                         s.batch.retain(|e| e.path != path);
+                        if path == home().join("keys.json") {
+                            s.bindings = bindings();
+                        }
                         if path == actions::prefs() {
                             match actions::Preferences::read() {
                                 Ok(p) => s.update_preferences(p, cx),
@@ -1272,7 +1399,17 @@ impl Workspace {
         match m {
             ToggleMark => {
                 if let Some(t) = self.current().filter(|t| !t.large) {
-                    let h = t.location(cx);
+                    let mut h = t.location(cx);
+                    h.detail = t
+                        .editor()
+                        .read(cx)
+                        .text()
+                        .slice_line(h.line)
+                        .chars()
+                        .take(160)
+                        .collect::<String>()
+                        .trim()
+                        .to_owned();
                     if let Some(i) = self
                         .marks
                         .iter()
@@ -1431,7 +1568,12 @@ impl Workspace {
             }
             FormatFile => self.run_tool(None, false, w, cx),
             CompleteWord => self.complete_word(w, cx),
-            StageFile | UnstageFile | StageHunk => self.git_stage(m, w, cx),
+            StageFile | UnstageFile | StageHunk | UnstageHunk => self.git_stage(m, w, cx),
+            RunTest | RunFile | Rerun => {
+                if let Err(err) = self.confirm_run(m, w, cx) {
+                    self.error(err);
+                }
+            }
             NewShell => {
                 if let Some(t) = self.shell.take() {
                     self.shells.push(t)
@@ -1482,6 +1624,31 @@ impl Workspace {
                         self.load_page(i, Some(next), 0, (0, None), w, cx)
                     }
                 }
+            }
+            Reopen => {
+                while !self.closed.is_empty() {
+                    let h = self.closed.remove(0);
+                    if h.path.is_file() {
+                        self.open(h, true, w, cx);
+                        break;
+                    }
+                }
+            }
+            WrapLines | Numbers | Guides | FormatSave | Retention => {
+                if let Err(e) = self.toggle_preference(m, w, cx) {
+                    self.error(e);
+                }
+            }
+            EditKeys => {
+                let p = home().join("keys.json");
+                if !p.exists()
+                    && let Err(e) = disk::persist(&p, b"{}\n")
+                {
+                    self.error(e);
+                    return;
+                }
+                self.mode = Explorer;
+                self.open(Hit::file(p), false, w, cx)
             }
             Prefs => {
                 let p = actions::prefs();
@@ -1592,7 +1759,7 @@ impl Workspace {
                             .or_else(|| self.current()?.path.parent().map(PathBuf::from))
                             .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().into()));
                         if let Some(dir) = dir {
-                            match terminal::Shell::start(dir, w, cx) {
+                            match terminal::Shell::start(dir, &[], w, cx) {
                                 Ok(t) => self.shell = Some(t),
                                 Err(e) => self.error(e),
                             }
@@ -1690,12 +1857,47 @@ impl Workspace {
                         (
                             word(&e.text().to_string(), e.cursor()).0.to_owned(),
                             t.path.clone(),
+                            if language(&t.path) == "go" && e.text().len() < 256 * 1024 {
+                                reference_receiver(&e.text().to_string(), e.cursor())
+                            } else {
+                                None
+                            },
                         )
                     });
                 }
                 self.mode = m;
+                let seed = if m == Search {
+                    self.current()
+                        .filter(|t| !t.large)
+                        .and_then(|t| {
+                            let editor = t.editor().read(cx);
+                            let range = editor.selected_range();
+                            if range.is_empty() || range.len() > 1024 {
+                                return None;
+                            }
+                            let value = editor.text().slice(range).to_string();
+                            if value.contains(['\n', '\r']) {
+                                return None;
+                            }
+                            let term = if self.search_options.regex {
+                                regex::escape(&value)
+                            } else {
+                                value
+                            };
+                            Some(if term.starts_with("re:") {
+                                format!("re:{}", regex::escape(&term))
+                            } else if TextQuery::parse(&term).term != term {
+                                format!("-- {term}")
+                            } else {
+                                term
+                            })
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 self.query.update(cx, |e, cx| {
-                    e.set_value("", w, cx);
+                    e.set_value(seed, w, cx);
                     if filterable(m) {
                         e.focus(w, cx)
                     }
@@ -1706,7 +1908,19 @@ impl Workspace {
         self.persist(cx);
         cx.notify();
     }
+    pub(super) fn composing(&self, w: &Window, cx: &App) -> bool {
+        [&self.query, &self.pattern, &self.replacement]
+            .iter()
+            .any(|e| e.read(cx).is_composing() && e.read(cx).focus_handle(cx).is_focused(w))
+            || self
+                .current()
+                .and_then(|t| t.editor.as_ref())
+                .is_some_and(|e| e.read(cx).is_composing())
+    }
     pub(super) fn handle(&mut self, k: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
+        if self.composing(w, cx) {
+            return;
+        }
         let key = k.key.as_str();
         let mods = k.modifiers;
         let primary = if cfg!(target_os = "macos") {
@@ -1845,6 +2059,7 @@ pub(super) fn key_name(k: &str) -> String {
 #[derive(Default)]
 pub(super) struct TextQuery<'a> {
     pub term: &'a str,
+    pub area: Option<&'a str>,
     pub tabs: Option<bool>, // true limits matches to dirty tabs
     ext: Option<&'a str>,
     path: Option<&'a str>,
@@ -1865,7 +2080,14 @@ impl<'a> TextQuery<'a> {
                 "ext" => q.ext = Some(v),
                 "path" => q.path = Some(v),
                 "repo" => q.repo = Some(v),
-                "scope" if matches!(v, "open" | "dirty") => q.tabs = Some(v == "dirty"),
+                "scope" if matches!(v, "open" | "dirty") => {
+                    q.tabs = Some(v == "dirty");
+                    q.area = None;
+                }
+                "scope" if matches!(v, "changed" | "dir" | "checkout" | "module" | "all") => {
+                    q.area = Some(v);
+                    q.tabs = None;
+                }
                 _ => break,
             }
             raw = tail.trim_start();

@@ -10,9 +10,28 @@ use std::{
     sync::mpsc::{self, SyncSender},
 };
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+const QUEUE_BYTES: usize = 24 * 1024 * 1024;
+struct Reservation(Arc<AtomicUsize>, usize);
+impl Reservation {
+    fn reserve(total: &Arc<AtomicUsize>, size: usize) -> Option<Self> {
+        total
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(size).filter(|v| *v <= QUEUE_BYTES)
+            })
+            .ok()?;
+        Some(Self(total.clone(), size))
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
 const MAX: usize = 4 * 1024 * 1024;
 type Job = Box<dyn FnOnce(&mut Store) -> Result<()> + Send>;
 pub(super) struct Journal {
+    queued: Arc<AtomicUsize>,
     jobs: Option<Arc<SyncSender<Job>>>,
     worker: Option<std::thread::JoinHandle<()>>,
     errors: mpsc::Receiver<String>,
@@ -50,6 +69,7 @@ impl Journal {
             }
         });
         Self {
+            queued: Default::default(),
             jobs: Some(Arc::new(tx)),
             worker: Some(worker),
             errors,
@@ -95,6 +115,7 @@ impl Journal {
             return Track::default();
         }
         Track {
+            queued: Some(self.queued.clone()),
             report: Some(self.report.clone()),
             writer: self.jobs.as_ref().map(Arc::downgrade),
             current: source,
@@ -121,6 +142,7 @@ impl Source {
 }
 #[derive(Default)]
 pub(super) struct Track {
+    queued: Option<Arc<AtomicUsize>>,
     report: Option<mpsc::Sender<String>>,
     writer: Option<std::sync::Weak<SyncSender<Job>>>,
     current: Option<Source>,
@@ -153,9 +175,29 @@ impl Track {
         if before.is_none() && after.is_none() {
             return;
         }
+        let size = [&before, &after]
+            .into_iter()
+            .filter_map(|it| it.as_ref())
+            .map(|s| match s {
+                Source::Open(r, Endings::Mixed(raw)) => r.len() + raw.len(),
+                Source::Open(r, _) => r.len(),
+                Source::Saved(v) => v.len(),
+            })
+            .sum();
+        let Some(guard) = self
+            .queued
+            .as_ref()
+            .and_then(|q| Reservation::reserve(q, size))
+        else {
+            if let Some(report) = &self.report {
+                let _ = report.send("History byte budget exceeded".into());
+            }
+            return;
+        };
         let (path, days, mib) = (path.to_owned(), self.days, self.mib);
         if tx
             .try_send(Box::new(move |db| {
+                let _reservation = guard;
                 let before = before.map(|s| s.text());
                 let after = after.map(|s| s.text());
                 db.record(&path, kind, before.as_deref(), after.as_deref(), days, mib)
@@ -766,6 +808,14 @@ mod tests {
         assert!(db.list(None, false, "", 0)?.is_empty());
         assert!(db.get(&disk::hash("after")).is_err());
         Ok(())
+    }
+    #[::core::prelude::v1::test]
+    fn queue_releases_rejected_jobs() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let guard = Reservation::reserve(&n, QUEUE_BYTES).unwrap();
+        assert!(Reservation::reserve(&n, 1).is_none());
+        drop(guard);
+        assert_eq!(n.load(Ordering::Relaxed), 0);
     }
     #[::core::prelude::v1::test]
     fn omit_secrets() {

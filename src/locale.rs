@@ -22,6 +22,18 @@ macro_rules! messages {
     }
 }
 messages! {
+WrapLines=>["Word wrap","自动换行","自動換行","ตัดบรรทัด","Перенос строк","Ajustar líneas","Retour à la ligne","Zeilenumbruch"];
+Numbers=>["Line numbers","行号","行號","หมายเลขบรรทัด","Номера строк","Números de línea","Numéros de ligne","Zeilennummern"];
+Guides=>["Indent guides","缩进参考线","縮排參考線","เส้นเยื้อง","Линии отступов","Guías de sangría","Guides d’indentation","Einzugslinien"];
+FormatSave=>["Format on save","保存时格式化","儲存時格式化","จัดรูปแบบเมื่อบันทึก","Форматировать при сохранении","Formatear al guardar","Formater à l’enregistrement","Beim Speichern formatieren"];
+Reopen=>["Reopen closed tab","重新打开关闭的标签","重新開啟已關閉分頁","เปิดแท็บที่ปิดอีกครั้ง","Открыть закрытую вкладку","Reabrir pestaña cerrada","Rouvrir l’onglet fermé","Geschlossenen Tab öffnen"];
+Retention=>["Local history · days (unencrypted)","本地历史 · 天数（未加密）","本機歷史 · 天數（未加密）","ประวัติในเครื่อง · วัน (ไม่เข้ารหัส)","Локальная история · дни (без шифрования)","Historial local · días (sin cifrar)","Historique local · jours (non chiffré)","Lokaler Verlauf · Tage (unverschlüsselt)"];
+EditKeys=>["Edit shortcuts","编辑快捷键","編輯快捷鍵","แก้ไขคีย์ลัด","Изменить сочетания клавиш","Editar atajos","Modifier les raccourcis","Tastenkürzel bearbeiten"];
+UnstageHunk=>["Unstage hunk at cursor","取消暂存当前改动块","取消暫存目前變更區塊","เลิกสเตจส่วนปัจจุบัน","Убрать блок из индекса","Quitar bloque del índice","Désindexer le bloc","Block aus Index entfernen"];
+DraftPending=>["Backing up draft…","草稿写入中…","草稿寫入中…","กำลังสำรองฉบับร่าง…","Сохранение черновика…","Guardando borrador…","Sauvegarde du brouillon…","Entwurf wird gesichert…"];
+DraftReady=>["Draft backed up","草稿已备份","草稿已備份","สำรองฉบับร่างแล้ว","Черновик сохранён","Borrador guardado","Brouillon sauvegardé","Entwurf gesichert"];
+InterruptedBatch=>["Interrupted batch · Review disk state","批量保存中断，请检查磁盘状态","批次儲存中斷，請檢查磁碟狀態","การบันทึกถูกขัดจังหวะ โปรดตรวจสอบไฟล์","Сохранение прервано. Проверьте файлы","Guardado interrumpido. Revisa los archivos","Enregistrement interrompu. Vérifiez les fichiers","Speichern abgebrochen. Dateien prüfen"];
+BatchStates=>["✓ Applied   − Original   ? Changed or missing","✓ 已写入   − 原版   ? 已变化或缺失","✓ 已寫入   − 原版   ? 已變更或遺失","✓ บันทึกแล้ว  − เดิม  ? เปลี่ยนหรือหายไป","✓ Записано  − Исходный  ? Изменён или удалён","✓ Aplicado  − Original  ? Cambiado o ausente","✓ Appliqué  − Original  ? Modifié ou absent","✓ Geschrieben  − Original  ? Geändert oder fehlt"];
 OpenTabs=>["Open tabs","已打开","已開啟","แท็บที่เปิด","Открытые вкладки","Pestañas abiertas","Onglets ouverts","Offene Tabs"];
 DirtyTabs=>["Unsaved tabs","未保存","未儲存","ยังไม่ได้บันทึก","Несохранённые","Sin guardar","Non enregistrés","Ungespeichert"];
 SortLines=>["Sort selected lines","所选行排序","排序所選行","เรียงบรรทัดที่เลือก","Сортировать строки","Ordenar líneas seleccionadas","Trier les lignes sélectionnées","Markierte Zeilen sortieren"];
@@ -81,6 +93,9 @@ Possible=>["Possible definitions", "可能的定义", "可能的定義", "คำ
 StageFile=>["Stage file", "暂存文件", "暫存檔案", "เพิ่มไฟล์", "Индексировать файл", "Preparar archivo", "Indexer le fichier", "Datei vormerken"];
 UnstageFile=>["Unstage file", "取消暂存", "取消暫存", "ยกเลิก", "Убрать из индекса", "Despreparar archivo", "Désindexer le fichier", "Vormerkung aufheben"];
 StagedDiff=>["Staged diff", "暂存差异", "暫存差異", "การเปลี่ยนแปลง", "Изменения в индексе", "Cambios preparados", "Diff indexé", "Vorgemerkte Änderungen"];
+RunTest=>["Run tests","运行测试","執行測試","เรียกใช้การทดสอบ","Запустить тесты","Ejecutar pruebas","Lancer les tests","Tests ausführen"];
+RunFile=>["Run file","运行文件","執行檔案","เรียกใช้ไฟล์","Запустить файл","Ejecutar archivo","Exécuter le fichier","Datei ausführen"];
+Rerun=>["Run again","重新运行","重新執行","เรียกใช้อีกครั้ง","Запустить снова","Volver a ejecutar","Relancer","Erneut ausführen"];
 NewShell=>["New terminal", "新建终端", "新增終端機", "เทอร์มินัลใหม่", "Новый терминал", "Nueva terminal", "Nouveau terminal", "Neues Terminal"];
 NextShell=>["Next terminal", "切换终端", "切換終端機", "เทอร์มินัลถัดไป", "Следующий терминал", "Terminal siguiente", "Terminal suivant", "Nächstes Terminal"];
 Prefs=>["Open preferences", "打开偏好设置", "開啟偏好設定", "การตั้งค่า", "Настройки", "Preferencias", "Préférences", "Einstellungen"];
@@ -93,6 +108,9 @@ SymbolTab=>["Symbols","符号","符號","สัญลักษณ์","Симв�
 ContentTab=>["Text","内容","內容","ข้อความ","Текст","Texto","Texte","Text"];
 Functions=>["Functions","仅函数","僅函式","ฟังก์ชัน","Функции","Funciones","Fonctions","Funktionen"];
 OnDemand=>["On demand","按需加载","按需載入","ตามต้องการ","По запросу","Bajo demanda","À la demande","Bei Bedarf"];
+FolderScope=>["Folder","目录","目錄","โฟลเดอร์","Папка","Carpeta","Dossier","Ordner"];
+ModuleScope=>["Module","模块","模組","โมดูล","Модуль","Módulo","Module","Modul"];
+RepoScope=>["Repository","仓库","儲存庫","คลังโค้ด","Репозиторий","Repositorio","Dépôt","Repository"];
 AllProjects=>["All projects","全部项目","所有專案","ทุกโปรเจกต์","Все проекты","Todos los proyectos","Tous les projets","Alle Projekte"];
 CaseSensitive=>["Match case","区分大小写","區分大小寫","ตรงตามตัวพิมพ์","Учитывать регистр","Distinguir mayúsculas","Respecter la casse","Groß-/Kleinschreibung"];
 WholeWord=>["Whole word","全词匹配","全字比對","ทั้งคำ","Слово целиком","Palabra completa","Mot entier","Ganzes Wort"];

@@ -199,12 +199,37 @@ impl Workspace {
             .on_click(cx.listener(move |s, _, w, cx| {
                 let opt = &mut s.search_options;
                 match mode {
+                    AllProjects if s.mode == Search => {
+                        let raw = s.query.read(cx).value().to_string();
+                        let q = commands::TextQuery::parse(&raw);
+                        let mut words = raw[..raw.len() - q.term.len()]
+                            .split_whitespace()
+                            .filter(|v| !v.starts_with("scope:"))
+                            .collect::<Vec<_>>();
+                        let next = match q.area {
+                            Some("module") => "scope:checkout",
+                            Some("checkout") => "scope:dir",
+                            Some("dir") => "scope:changed",
+                            Some("changed") => "scope:all",
+                            Some("all") => "scope:module",
+                            _ if opt.all => "scope:module",
+                            _ => "scope:all",
+                        };
+                        opt.all = next == "scope:all";
+                        s.text_all = opt.all;
+                        words.insert(0, next);
+                        words.push(q.term);
+                        s.query.update(cx, |e, cx| {
+                            e.set_value(words.join(" "), w, cx);
+                            e.focus(w, cx)
+                        });
+                    }
                     OpenTabs | DirtyTabs => {
                         let raw = s.query.read(cx).value().to_string();
                         let q = commands::TextQuery::parse(&raw);
                         let mut words = raw[..raw.len() - q.term.len()]
                             .split_whitespace()
-                            .filter(|v| !matches!(*v, "scope:open" | "scope:dirty"))
+                            .filter(|v| !v.starts_with("scope:"))
                             .collect::<Vec<_>>();
                         if q.tabs != Some(mode == DirtyTabs) {
                             words.insert(
@@ -389,6 +414,13 @@ impl Workspace {
                 } else {
                     None
                 };
+                let area = if mode == Search {
+                    commands::TextQuery::parse(&self.query.read(cx).value())
+                        .area
+                        .map(str::to_owned)
+                } else {
+                    None
+                };
                 let label = if !opt.all {
                     self.scope.as_deref().map(base)
                 } else {
@@ -418,7 +450,22 @@ impl Workspace {
                             .child(self.search_toggle(WholeWord, "‘ab’".into(), opt.whole, cx))
                             .child(self.search_toggle(RegexMode, ".*".into(), opt.regex, cx))
                     })
-                    .when(tabs.is_none(), |d| {
+                    .when_some(area.clone(), |d, a| {
+                        let title = self.t(match a.as_str() {
+                            "checkout" => RepoScope,
+                            "dir" => FolderScope,
+                            "module" => ModuleScope,
+                            "changed" => Changes,
+                            _ => AllProjects,
+                        });
+                        d.child(self.search_toggle(
+                            AllProjects,
+                            format!("{title} ⇄"),
+                            a != "all",
+                            cx,
+                        ))
+                    })
+                    .when(tabs.is_none() && area.is_none(), |d| {
                         d.child(self.search_toggle(
                             AllProjects,
                             format!("{label} ⇄"),
@@ -599,6 +646,33 @@ impl Workspace {
                                                     .border_l_2()
                                                     .border_color(rgb(0xff743f))
                                             })
+                                            .when(
+                                                mode == Search && s.show_replace && !s.busy,
+                                                |d| {
+                                                    let key = (h.path.clone(), h.line, h.col);
+                                                    d.child(
+                                                        row()
+                                                            .id(("match-toggle", i))
+                                                            .w(px(22.))
+                                                            .h_full()
+                                                            .child(if s.skipped.contains(&key) {
+                                                                "☐"
+                                                            } else {
+                                                                "☑"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |s, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    if !s.skipped.remove(&key) {
+                                                                        s.skipped
+                                                                            .insert(key.clone());
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                },
+                                            )
                                             .when(mode == Review, |d| {
                                                 d.child(
                                                     row()
@@ -683,7 +757,12 @@ impl Workspace {
                                                         {
                                                             format!("{}   {}", h.label, h.detail)
                                                         } else if mode == Search {
-                                                            format!("{}   {}", h.line + 1, h.label)
+                                                            format!(
+                                                                "{}:{}   {}",
+                                                                h.line + 1,
+                                                                h.col + 1,
+                                                                h.label
+                                                            )
                                                         } else {
                                                             h.label.clone()
                                                         },
@@ -1051,6 +1130,14 @@ impl Render for Workspace {
             self.t(Saving)
         } else if t.is_some_and(|t| t.large) {
             self.t(Large)
+        } else if self.info.is_empty()
+            && let Some(t) = t.filter(|t| t.dirty)
+        {
+            self.t(if t.backed.get() == Some(t.revision) {
+                DraftReady
+            } else {
+                DraftPending
+            })
         } else {
             &self.info
         };
@@ -1276,6 +1363,9 @@ impl Render for Workspace {
                                     .truncate()
                                     .child(sh.read(cx).dir.display().to_string()),
                             )
+                        })
+                        .when(self.last_run.is_some(), |d| {
+                            d.child(self.button(Rerun, "refresh-cw", cx))
                         })
                         .child(self.button(NewShell, "plus", cx))
                         .child(self.button(NextShell, "arrow-right", cx))

@@ -24,7 +24,9 @@ impl Workspace {
     // Reuse only complete inventories under a live recursive watcher. A
     // filesystem notification or root change invalidates the entire cache.
     pub(super) fn park_search(&mut self) {
-        let Some(d) = self.demand.take() else { return };
+        let Some(mut d) = self.demand.take() else {
+            return;
+        };
         if cfg!(any(target_os = "macos", windows))
             && !d.indexing
             && !d.paths.is_empty()
@@ -35,7 +37,19 @@ impl Workspace {
             if self.inventories.len() >= 3 {
                 self.inventories.remove(0);
             }
+            d.started = std::time::Instant::now();
             self.inventories.push(d);
+        }
+    }
+    pub(super) fn expire_inventories(&mut self, cx: &mut Context<Self>) {
+        let n = self.inventories.len();
+        self.inventories
+            .retain(|d| d.started.elapsed().as_secs() < 20);
+        if n != self.inventories.len() && self.demand.is_none() {
+            self.misses = Default::default();
+            cx.background_executor()
+                .spawn(async { release_pages() })
+                .detach();
         }
     }
     pub(super) fn warm_file(&self, path: &Path, cx: &mut Context<Self>) {

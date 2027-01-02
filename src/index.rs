@@ -129,6 +129,15 @@ fn member(n: Node, key: &str, s: &str) -> String {
 }
 fn decl(n: Node) -> Option<Node> {
     match n.kind() {
+        "constructor_signature" | "factory_constructor_signature" => {
+            let mut c = n.walk();
+            n.named_children(&mut c).filter(|x| ident(*x)).nth(1)
+        }
+        "getter_signature"
+        | "setter_signature"
+        | "extension_declaration"
+        | "static_final_declaration"
+        | "initialized_identifier" => field(n, "name"),
         "function_declaration"
         | "function_definition"
         | "function_signature"
@@ -194,7 +203,7 @@ fn owner(n: Node, s: &str) -> String {
     }
     String::new()
 }
-fn walk(root: Node, mut visit: impl FnMut(Node)) {
+fn walk<'tree>(root: Node<'tree>, mut visit: impl FnMut(Node<'tree>)) {
     let mut c = root.walk();
     loop {
         visit(c.node());
@@ -265,6 +274,10 @@ pub fn declarations(lang: &str, path: &Path, s: &str) -> Vec<(Hit, bool)> {
                         | "function_signature"
                         | "function_item"
                         | "function_signature_item"
+                        | "constructor_signature"
+                        | "factory_constructor_signature"
+                        | "setter_signature"
+                        | "getter_signature"
                         | "method_definition"
                         | "method_declaration"
                         | "method_elem"
@@ -450,7 +463,9 @@ fn bundled(path: &Path, src: &str) -> bool {
     language(path) == "javascript" && src.len() > 32768 && src.lines().any(|l| l.len() > 32768)
 }
 pub fn stamp(p: &Path) -> Option<(i64, i64)> {
-    let m = fs::metadata(p).ok()?;
+    metadata_stamp(&fs::metadata(p).ok()?)
+}
+fn metadata_stamp(m: &fs::Metadata) -> Option<(i64, i64)> {
     let version = m
         .modified()
         .ok()?
@@ -490,7 +505,7 @@ impl Index {
     pub fn open(root: &Path) -> Result<Self> {
         let dir = home().join("index");
         fs::create_dir_all(&dir)?;
-        let conn = Connection::open(dir.join(format!("{}-v3.db", key(root))))?;
+        let conn = Connection::open(dir.join(format!("{}-v4.db", key(root))))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-4096;
         CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY,path TEXT UNIQUE,mtime INTEGER,size INTEGER);
         CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts5(words, content='',contentless_delete=1,detail=none,tokenize='unicode61 tokenchars ''_''');
@@ -641,12 +656,14 @@ impl Index {
         self.conn
             .execute_batch("PRAGMA cache_size=-16384; PRAGMA wal_autocheckpoint=8192;")?;
         let jobs = jobs.into_iter();
-        let (send, receive) = std::sync::mpsc::sync_channel(2);
+        let (send, receive) = std::sync::mpsc::sync_channel(4);
         let queue = std::sync::Mutex::new(jobs);
         let workers = if total > 512 && filter.is_none() {
             1
         } else {
-            3.min(total)
+            std::thread::available_parallelism()
+                .map_or(3, |n| n.get().saturating_sub(2).clamp(2, 6))
+                .min(total)
         };
         std::thread::scope(|scope| -> Result<()> {
             for _ in 0..workers {
@@ -727,7 +744,7 @@ impl Index {
                 }
                 tx.commit()?;
                 progress(done, total);
-                if total > 512 && done % 2048 == 0 {
+                if prefix.is_none() && total > 512 && done % 2048 == 0 {
                     release_pages();
                 }
             }
@@ -905,6 +922,14 @@ pub fn confident(path: &Path, src: &str, at: usize, h: &Hit) -> bool {
     }
     if language(path) == "go" {
         if selector {
+            if h.path.parent() == path.parent()
+                && let Some(recv) = go::receiver(src, start)
+            {
+                return h
+                    .detail
+                    .split_once(" · ")
+                    .is_some_and(|(owner, _)| owner == recv);
+            }
             return go::matches_import(path, src, start, &h.path);
         }
         return h.path.parent() == path.parent() && !h.detail.contains(" · ");
@@ -966,8 +991,13 @@ pub fn resolve_definition(
         .strip_suffix('.')
         .map(|s| word(s, s.len()).0)
         .unwrap_or("");
-    let mut ty = receiver_type(left, recv);
-    if language(path) == "go" && !recv.is_empty() {
+    let explicit = if language(path) == "go" && !recv.is_empty() {
+        go::receiver(src, start)
+    } else {
+        None
+    };
+    let mut ty = explicit.clone().or_else(|| receiver_type(left, recv));
+    if explicit.is_none() && language(path) == "go" && !recv.is_empty() {
         let assign = regex::Regex::new(&format!(
             r"\b{}\s*:?=\s*(?:(\w+)\.)?(\w+)\(",
             regex::escape(recv)
@@ -999,9 +1029,52 @@ pub fn resolve_definition(
         let scope = h.detail.split_once(" · ").map(|a| a.0);
         let matched = scope.is_some() && scope == ty.as_deref()
             || !recv.is_empty() && h.path.parent().is_some_and(|p| base(p) == recv);
-        (!matched, h.path != path, h.path.parent() != path.parent())
+        (!matched, h.path.parent() != path.parent(), h.path != path)
     });
     Ok(hits)
+}
+// A miss for a literal is also a miss for any longer literal containing it.
+// Never reuse a positive result. Every negative is tied to the exact path order
+// and revalidated against the live file identity, ctime, mtime and size.
+#[derive(Clone, Default)]
+pub struct MissCache(std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<Misses>>>>);
+struct Misses {
+    term: String,
+    sensitive: bool,
+    stamps: Vec<std::sync::OnceLock<(u64, i64, i64)>>,
+}
+fn file_tag(path: &Path, stamp: (i64, i64)) -> (u64, i64, i64) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    path.hash(&mut h);
+    (h.finish(), stamp.0, stamp.1)
+}
+impl MissCache {
+    fn prepare(
+        &self,
+        paths: &[&Path],
+        term: &str,
+        sensitive: bool,
+    ) -> (Option<std::sync::Arc<Misses>>, Misses) {
+        let old = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| {
+                m.stamps.len() == paths.len() && sensitive == m.sensitive && term.contains(&m.term)
+            })
+            .cloned();
+        (
+            old,
+            Misses {
+                term: term.into(),
+                sensitive,
+                stamps: (0..paths.len()).map(|_| Default::default()).collect(),
+            },
+        )
+    }
 }
 #[derive(Default, Clone, Copy)]
 pub struct SearchOptions {
@@ -1062,6 +1135,7 @@ impl SearchOptions {
     ) -> Result<()> {
         self.search_buffers(paths, query, refs, cancel, &HashMap::new(), 500, emit)
     }
+    #[cfg(test)]
     pub fn search_buffers(
         self,
         paths: Vec<&Path>,
@@ -1070,6 +1144,19 @@ impl SearchOptions {
         cancel: &std::sync::atomic::AtomicBool,
         buffers: &HashMap<PathBuf, String>,
         limit: usize,
+        emit: impl FnMut(Vec<Hit>),
+    ) -> Result<()> {
+        self.search_cached(paths, query, refs, cancel, buffers, limit, None, emit)
+    }
+    pub fn search_cached(
+        self,
+        paths: Vec<&Path>,
+        query: &str,
+        refs: bool,
+        cancel: &AtomicBool,
+        buffers: &HashMap<PathBuf, String>,
+        limit: usize,
+        cache: Option<&MissCache>,
         mut emit: impl FnMut(Vec<Hit>),
     ) -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -1077,11 +1164,26 @@ impl SearchOptions {
             return Ok(());
         }
         let re = self.pattern(query, refs)?;
+        let cache = cache.filter(|_| {
+            cfg!(unix)
+                && !refs
+                && !self.regex
+                && !self.whole
+                && !query.starts_with("re:")
+                && query.len() <= 1024
+                && paths.len() <= 140_000
+        });
+        let passes = cache.map(|c| c.prepare(&paths, query, self.sensitive));
+        let errors = AtomicUsize::new(0);
+        let skipped = AtomicUsize::new(0);
         let next = AtomicUsize::new(0);
         let count = AtomicUsize::new(0);
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
         std::thread::scope(|scope| {
-            for _ in 0..4.min(paths.len()) {
+            let threads = std::thread::available_parallelism()
+                .map_or(4, |v| v.get().saturating_sub(2).clamp(2, 8));
+            for _ in 0..threads.min(paths.len()) {
+                let (passes, errors, skipped) = (&passes, &errors, &skipped);
                 let tx = tx.clone();
                 let (next, count, paths) = (&next, &count, &paths);
                 let re = re.clone();
@@ -1089,16 +1191,29 @@ impl SearchOptions {
                     use std::io::Read;
                     let mut bytes = Vec::new();
                     while !cancel.load(Relaxed) && count.load(Relaxed) < limit {
-                        let Some(&path) = paths.get(next.fetch_add(1, Relaxed)) else {
+                        let i = next.fetch_add(1, Relaxed);
+                        let Some(&path) = paths.get(i) else {
                             break;
                         };
                         let mut out = if let Some(s) = buffers.get(path) {
                             match_file(path, s, &re, query, refs, limit)
                         } else {
+                            if let Some((Some(old), current)) = passes
+                                && let Some(previous) = old.stamps[i].get()
+                                && stamp(path).map(|s| file_tag(path, s)) == Some(*previous)
+                            {
+                                let _ = current.stamps[i].set(*previous);
+                                skipped.fetch_add(1, Relaxed);
+                                continue;
+                            }
                             let Ok(mut file) = fs::File::open(path) else {
+                                errors.fetch_add(1, Relaxed);
                                 continue;
                             };
-                            let Ok(meta) = file.metadata() else { continue };
+                            let Ok(meta) = file.metadata() else {
+                                errors.fetch_add(1, Relaxed);
+                                continue;
+                            };
                             if !meta.is_file() {
                                 continue;
                             }
@@ -1106,27 +1221,62 @@ impl SearchOptions {
                                 if refs {
                                     continue;
                                 }
-                                large_matches(file, path, &re, limit, cancel).unwrap_or_default()
+                                let Ok(found) = large_matches(file, path, &re, limit, cancel)
+                                else {
+                                    errors.fetch_add(1, Relaxed);
+                                    continue;
+                                };
+                                if found.is_empty()
+                                    && let Some((_, current)) = passes
+                                    && let Some(s) = metadata_stamp(&meta)
+                                {
+                                    let _ = current.stamps[i].set(file_tag(path, s));
+                                }
+                                found
                             } else {
                                 bytes.clear();
-                                if meta.len() > 128 * 1024
-                                    && ((&mut file).take(8192).read_to_end(&mut bytes).is_err()
-                                        || bytes.contains(&0))
-                                {
-                                    continue;
+                                bytes.reserve((meta.len() as usize).min(128 * 1024) + 1);
+                                let miss = || {
+                                    if let Some((_, current)) = passes
+                                        && let Some(s) = metadata_stamp(&meta)
+                                    {
+                                        let _ = current.stamps[i].set(file_tag(path, s));
+                                    }
+                                };
+                                if meta.len() > 128 * 1024 {
+                                    if (&mut file).take(8192).read_to_end(&mut bytes).is_err() {
+                                        errors.fetch_add(1, Relaxed);
+                                        continue;
+                                    }
+                                    if bytes.contains(&0) {
+                                        miss();
+                                        continue;
+                                    }
                                 }
                                 if file
                                     .take(8 * 1024 * 1024 + 1)
                                     .read_to_end(&mut bytes)
                                     .is_err()
-                                    || bytes.contains(&0)
                                 {
+                                    errors.fetch_add(1, Relaxed);
+                                    continue;
+                                }
+                                if bytes.contains(&0) {
+                                    miss();
                                     continue;
                                 }
                                 let Ok(s) = std::str::from_utf8(&bytes) else {
+                                    miss();
                                     continue;
                                 };
-                                if !re.is_match(s) || (refs && bundled(path, s)) {
+                                if (!self.regex && !query.starts_with("re:") && !re.is_match(s))
+                                    || (refs && bundled(path, s))
+                                {
+                                    if let Some((_, current)) = passes
+                                        && let Some(s) = metadata_stamp(&meta)
+                                    {
+                                        let _ = current.stamps[i].set(file_tag(path, s));
+                                    }
                                     continue;
                                 }
                                 match_file(path, s, &re, query, refs, limit)
@@ -1159,9 +1309,34 @@ impl SearchOptions {
                 emit(chunk)
             }
         });
+        if std::env::var_os("FOLIO_METRICS").is_some() {
+            eprintln!(
+                "folio.search files={} skipped={} errors={}",
+                paths.len(),
+                skipped.load(Relaxed),
+                errors.load(Relaxed)
+            );
+        }
+        if let (Some(cache), Some((_, new))) = (cache, passes)
+            && !cancel.load(Relaxed)
+            && count.load(Relaxed) < limit
+            && errors.load(Relaxed) == 0
+        {
+            let mut list = cache.0.lock().unwrap();
+            list.retain(|prev| prev.term != new.term || prev.sensitive != new.sensitive);
+            if list.len() >= 3 {
+                list.remove(0);
+            }
+            list.push(std::sync::Arc::new(new));
+        }
         if paths.len() > 1000 {
             release_pages();
         }
+        anyhow::ensure!(
+            errors.load(Relaxed) == 0,
+            "{} unreadable files",
+            errors.load(Relaxed)
+        );
         Ok(())
     }
 }
@@ -1177,7 +1352,7 @@ fn large_matches(
     let mut file = BufReader::with_capacity(256 * 1024, input);
     let mut buf = vec![];
     let mut out = vec![];
-    let (mut line, mut offset, mut matched) = (0, 0, false);
+    let (mut line, mut offset, mut next) = (0, 0, 0usize);
     while !cancel.load(Relaxed) && out.len() < limit {
         if buf.is_empty() {
             let block = file.fill_buf()?;
@@ -1187,9 +1362,9 @@ fn large_matches(
             if let Some(end) = block.iter().rposition(|&b| b == b'\n')
                 && let Ok(text) = std::str::from_utf8(&block[..=end])
             {
-                if re.is_match(text) {
+                if re.is_match(text) || re.as_str().contains('\\') {
                     for (n, body) in text.lines().enumerate() {
-                        if let Some(m) = re.find(body) {
+                        for m in re.find_iter(body) {
                             let begin = body.ceil_char_boundary(m.start().saturating_sub(55));
                             out.push(Hit {
                                 path: path.to_owned(),
@@ -1199,7 +1374,7 @@ fn large_matches(
                                 detail: String::new(),
                             });
                             if out.len() >= limit {
-                                break;
+                                return Ok(out);
                             }
                         }
                     }
@@ -1223,7 +1398,22 @@ fn large_matches(
             Err(_) => return Ok(vec![]),
         };
         let body = text.trim_end_matches(['\r', '\n']);
-        if !matched && let Some(m) = re.find(body) {
+        let done = end || file.fill_buf()?.is_empty();
+        let boundary = if done {
+            body.len()
+        } else {
+            body.floor_char_boundary(body.len().saturating_sub(8192))
+        };
+        let resume = next.saturating_sub(offset).min(body.len());
+        let mut matches = re.find_iter(body).filter(|m| m.start() >= resume);
+        while let Some(m) = matches.next() {
+            if !done && m.start() >= boundary {
+                break;
+            }
+            if offset + m.start() < next {
+                continue;
+            }
+            next = offset + m.end().max(m.start() + 1);
             let start = body.ceil_char_boundary(m.start().saturating_sub(55));
             out.push(Hit {
                 path: path.into(),
@@ -1232,15 +1422,20 @@ fn large_matches(
                 label: body[start..].trim().chars().take(150).collect(),
                 detail: String::new(),
             });
-            matched = true;
+            if out.len() >= limit {
+                return Ok(out);
+            }
         }
         if end {
             line += 1;
-            matched = false;
+            next = 0;
             offset = 0;
             buf.clear()
         } else {
-            let drop = text.floor_char_boundary(text.len().saturating_sub(8192));
+            if done {
+                break;
+            }
+            let drop = boundary;
             offset += drop;
             buf.drain(..drop);
         }
@@ -1294,7 +1489,7 @@ fn match_file(
         }
     } else {
         for (line, body) in s.lines().enumerate() {
-            if let Some(m) = re.find(body) {
+            for m in re.find_iter(body) {
                 let start = body.ceil_char_boundary(m.start().saturating_sub(55));
                 out.push(Hit {
                     path: path.to_owned(),
@@ -1304,7 +1499,7 @@ fn match_file(
                     detail: String::new(),
                 });
                 if out.len() >= limit {
-                    break;
+                    return out;
                 }
             }
         }
@@ -1443,8 +1638,11 @@ mod more_tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].label, "Run → Hello");
         assert_eq!(
-            search(&files, "re:H.llo", false, &AtomicBool::new(false))?.len(),
-            2
+            search(&files, "re:H.llo", false, &AtomicBool::new(false))?
+                .iter()
+                .map(|h| (h.line, h.col))
+                .collect::<Vec<_>>(),
+            [(1, 5), (2, 12), (2, 25)]
         );
         assert!(search(&files, "re:[", false, &AtomicBool::new(false)).is_err());
         Ok(())
@@ -1887,7 +2085,7 @@ fn match_line_oracle() -> Result<()> {
                 && !s.contains('\0')
             {
                 for (n, line) in s.lines().enumerate() {
-                    if let Some(col) = line.find(term) {
+                    for (col, _) in line.match_indices(term) {
                         expected.push((path.clone(), n, col));
                     }
                 }
@@ -1905,5 +2103,116 @@ fn match_line_oracle() -> Result<()> {
             "Line or column mismatch"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn individual_hits_across_chunks() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let p = tmp.path().join("columns.txt");
+    fs::write(&p, "中文 abc abc\r\n😀abc\n")?;
+    let hits = search(std::slice::from_ref(&p), "abc", false, &Default::default())?;
+    assert_eq!(
+        hits.iter().map(|h| (h.line, h.col)).collect::<Vec<_>>(),
+        [(0, 7), (0, 11), (1, 4)]
+    );
+    let body = format!("{}abc abc\nabc\r\n", "x".repeat(1024 * 1024 - 1));
+    fs::write(&p, body)?;
+    let hits = large_matches(
+        fs::File::open(&p)?,
+        &p,
+        &regex::Regex::new("abc")?,
+        10,
+        &Default::default(),
+    )?;
+    assert_eq!(
+        hits.iter().map(|h| (h.line, h.col)).collect::<Vec<_>>(),
+        [(0, 1048575), (0, 1048579), (1, 0)]
+    );
+    Ok(())
+}
+
+pub fn reference_receiver(src: &str, at: usize) -> Option<String> {
+    go::receiver(src, word(src, at).1)
+}
+pub fn annotate_receivers(
+    hits: &mut [Hit],
+    origin: &Path,
+    expected: &str,
+    buffers: &HashMap<PathBuf, String>,
+    cancel: &AtomicBool,
+) {
+    for group in hits.chunk_by_mut(|a, b| a.path == b.path) {
+        let p = &group[0].path;
+        if cancel.load(Relaxed) {
+            return;
+        }
+        if p.parent() != origin.parent() || group.len() > 64 {
+            continue;
+        }
+        let disk;
+        let body = if let Some(body) = buffers.get(p) {
+            body
+        } else {
+            if !fs::metadata(p).is_ok_and(|m| m.len() < 256 * 1024) {
+                continue;
+            }
+            let Ok(s) = fs::read_to_string(p) else {
+                continue;
+            };
+            disk = s;
+            &disk
+        };
+        let Some(tree) = parse("go", body) else {
+            continue;
+        };
+        for h in group {
+            if cancel.load(Relaxed) {
+                return;
+            }
+            let at = body
+                .split_inclusive('\n')
+                .take(h.line)
+                .map(str::len)
+                .sum::<usize>()
+                + h.col;
+            if let Some(owner) = go::receiver_in(&tree, body, at) {
+                h.label = format!(
+                    "{} {owner} · {}",
+                    if owner == expected { "≈" } else { "≠" },
+                    h.label
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_search_revalidates_files_and_overlays() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let p = temp.path().join("a");
+    let q = temp.path().join("b");
+    fs::write(&p, "xxx")?;
+    fs::write(&q, "aba")?;
+    let cache = MissCache::default();
+    let run = |s: &str, buf: &HashMap<PathBuf, String>| -> Result<usize> {
+        let mut n = 0;
+        SearchOptions::default().search_cached(
+            vec![&p, &q],
+            s,
+            false,
+            &AtomicBool::new(false),
+            buf,
+            500,
+            Some(&cache),
+            |v| n += v.len(),
+        )?;
+        Ok(n)
+    };
+    assert_eq!(run("ab", &HashMap::new())?, 1);
+    assert_eq!(run("aba", &HashMap::from([(p.clone(), "aba".into())]))?, 2);
+    fs::write(&p, "aba")?;
+    assert_eq!(run("aba", &HashMap::new())?, 2);
+    assert_eq!(run("a", &HashMap::new())?, 4);
     Ok(())
 }

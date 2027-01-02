@@ -62,7 +62,29 @@ fn uri(path: &Path) -> Result<String> {
         .context("file URI")?
         .to_string())
 }
+#[cfg(test)]
 pub fn lookup(root: &Path, path: &Path, s: &str, at: usize, mode: Msg) -> Result<Vec<Hit>> {
+    request(
+        root,
+        path,
+        s,
+        at,
+        mode,
+        &Default::default(),
+        Default::default(),
+        None,
+    )
+}
+pub fn request(
+    root: &Path,
+    path: &Path,
+    s: &str,
+    at: usize,
+    mode: Msg,
+    buffers: &std::collections::HashMap<std::path::PathBuf, String>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    executable: Option<&Path>,
+) -> Result<Vec<Hit>> {
     let lang = language(path);
     let (program, args): (&str, &[&str]) = match lang {
         "go" => ("gopls", &[]),
@@ -72,7 +94,21 @@ pub fn lookup(root: &Path, path: &Path, s: &str, at: usize, mode: Msg) -> Result
         "javascript" | "typescript" | "tsx" => ("typescript-language-server", &["--stdio"]),
         _ => anyhow::bail!("LSP · {lang}"),
     };
-    let mut child = Command::new(program)
+    let started = std::time::Instant::now();
+    if let Some(p) = executable {
+        ensure!(
+            p.is_absolute() && p.is_file(),
+            "Invalid language server path"
+        );
+    }
+    let mut command = Command::new(executable.unwrap_or_else(|| Path::new(program)));
+    if lang == "go" {
+        command
+            .env("GOPROXY", "off")
+            .env("GOTOOLCHAIN", "local")
+            .env("GOVCS", "*:off");
+    }
+    let mut child = command
         .args(args)
         .current_dir(root)
         .stdin(Stdio::piped())
@@ -84,7 +120,17 @@ pub fn lookup(root: &Path, path: &Path, s: &str, at: usize, mode: Msg) -> Result
     let mut w = child.stdin.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let guard = std::thread::spawn(move || {
-        let _ = rx.recv_timeout(Duration::from_secs(30));
+        let start = std::time::Instant::now();
+        while !cancel.load(std::sync::atomic::Ordering::Relaxed)
+            && start.elapsed() < Duration::from_secs(30)
+        {
+            if !matches!(
+                rx.recv_timeout(Duration::from_millis(50)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                break;
+            }
+        }
         let _ = child.kill();
         let _ = child.wait();
     });
@@ -104,6 +150,15 @@ pub fn lookup(root: &Path, path: &Path, s: &str, at: usize, mode: Msg) -> Result
             &mut w,
             json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":file,"languageId":lang,"text":s,"version":1}}}),
         )?;
+        for (other, body) in buffers {
+            if other == path || !other.starts_with(root) || language(other) != lang {
+                continue;
+            }
+            send(
+                &mut w,
+                json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri(other)?,"languageId":lang,"text":body,"version":1}}}),
+            )?;
+        }
         let left = &s[..s.floor_char_boundary(at.min(s.len()))];
         let line = left.matches('\n').count();
         let ch = left.rsplit('\n').next().unwrap().encode_utf16().count();
@@ -144,6 +199,8 @@ pub fn lookup(root: &Path, path: &Path, s: &str, at: usize, mode: Msg) -> Result
         let ch = pos["character"].as_u64().unwrap_or_default() as usize;
         let body = if p == path {
             s.lines().nth(line).unwrap_or("").to_string()
+        } else if let Some(text) = buffers.get(&p) {
+            text.lines().nth(line).unwrap_or("").to_string()
         } else {
             std::fs::File::open(&p)
                 .ok()
@@ -164,7 +221,7 @@ pub fn lookup(root: &Path, path: &Path, s: &str, at: usize, mode: Msg) -> Result
             line,
             col,
             label: body.trim().chars().take(150).collect(),
-            detail: program.into(),
+            detail: format!("{} · {} ms", program, started.elapsed().as_millis()),
         })
     }
     Ok(hits)
@@ -189,6 +246,26 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, root.join("a.go"));
         assert_eq!((hits[0].line, hits[0].col), (1, 5));
+        let overlay = std::collections::HashMap::from([(
+            root.join("a.go"),
+            "package sample\n\nfunc Unsaved() {}\n".into(),
+        )]);
+        let src = s.replace("Hello", "Unsaved");
+        let result = request(
+            &root,
+            &path,
+            &src,
+            src.find("Unsaved").unwrap(),
+            Msg::Precise,
+            &overlay,
+            Default::default(),
+            None,
+        )?;
+        assert_eq!((result[0].line, result[0].col), (2, 5));
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.go"))?,
+            "package sample\nfunc Hello() {}\n"
+        );
         Ok(())
     }
 }

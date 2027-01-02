@@ -32,6 +32,17 @@ mod terminal;
 mod timeline;
 mod view;
 const SHORTCUTS: &[(Msg, &str)] = &[
+    (RunTest, ""),
+    (RunFile, ""),
+    (Rerun, ""),
+    (Reopen, "⇧T"),
+    (WrapLines, ""),
+    (Numbers, ""),
+    (Guides, ""),
+    (FormatSave, ""),
+    (Retention, ""),
+    (EditKeys, ""),
+    (UnstageHunk, ""),
     (ToggleMark, "⇧B"),
     (Marks, "⇧J"),
     (EditTrail, ""),
@@ -127,6 +138,7 @@ struct Tab {
     large: bool,
     endings: Endings,
     edited: bool,
+    parked: bool,
     revision: u64,
     backed: std::cell::Cell<Option<u64>>,
     saving: bool,
@@ -266,7 +278,9 @@ pub struct Workspace {
     edits: Vec<review::Edit>,
     snippet: String,
     collapsed: HashSet<PathBuf>,
+    misses: MissCache,
     grouped: Vec<Hit>,
+    skipped: HashSet<(PathBuf, usize, usize)>,
     prefs: actions::Preferences,
     recent: Vec<PathBuf>,
     projects: Vec<PathBuf>,
@@ -276,6 +290,7 @@ pub struct Workspace {
     recent_commands: Vec<Msg>,
     limit: usize,
     replacement: Entity<InputState>,
+    last_run: Option<terminal::Run>,
     shells: Vec<Entity<terminal::Shell>>,
     roots: Vec<PathBuf>,
     snapshots: HashMap<PathBuf, Snapshot>,
@@ -290,6 +305,7 @@ pub struct Workspace {
     preview: Option<(String, Entity<EditorState>)>,
     peek: bool,
     marks: Vec<Hit>,
+    closed: Vec<Hit>,
     edit_trail: Vec<Hit>,
     groups: Vec<disk::TabGroup>,
     back: Vec<Hit>,
@@ -302,7 +318,7 @@ pub struct Workspace {
     query: Entity<InputState>,
     search_options: SearchOptions,
     pattern: Entity<InputState>,
-    ref_target: Option<(String, PathBuf)>,
+    ref_target: Option<(String, PathBuf, Option<String>)>,
     scope: Option<PathBuf>,
     demand: Option<demand::Demand>,
     inventories: Vec<demand::Demand>,
@@ -460,6 +476,7 @@ impl Workspace {
             tree: explorer::Tree::new(&session, w, cx),
             peek: false,
             marks: session.marks,
+            closed: vec![],
             edit_trail: session.edits,
             groups: session.groups,
             back: session.back,
@@ -506,7 +523,9 @@ impl Workspace {
             edits: vec![],
             snippet: String::new(),
             collapsed: HashSet::new(),
+            misses: Default::default(),
             grouped: vec![],
+            skipped: HashSet::new(),
             prefs: actions::Preferences::read().unwrap_or_default(),
             recent: session.recent,
             projects: session.projects,
@@ -515,19 +534,24 @@ impl Workspace {
             history: vec![],
             recent_commands: vec![],
             limit: 500,
+            last_run: None,
             shells: vec![],
             replacement: cx.new(|cx| InputState::new(w, cx).placeholder(Replacement.get(lang))),
             bindings: commands::bindings(),
         };
         cx.subscribe_in(&s.pattern, w, |this, _, ev: &InputEvent, w, cx| match ev {
             InputEvent::Change if this.mode == Search => this.filter(w, cx),
-            InputEvent::PressEnter { .. } => this.choose(this.selected, w, cx),
+            InputEvent::PressEnter { .. } if !this.composing(w, cx) => {
+                this.choose(this.selected, w, cx)
+            }
             _ => {}
         })
         .detach();
         cx.subscribe_in(&query, w, |this, _, ev: &InputEvent, w, cx| match ev {
             InputEvent::Change if commands::filterable(this.mode) => this.filter(w, cx),
-            InputEvent::PressEnter { .. } => this.choose(this.selected, w, cx),
+            InputEvent::PressEnter { .. } if !this.composing(w, cx) => {
+                this.choose(this.selected, w, cx)
+            }
             _ => {}
         })
         .detach();
@@ -619,6 +643,7 @@ impl Workspace {
                         }
                         if !expansion || changed {
                             s.inventories.clear();
+                            s.misses = Default::default();
                         }
                         if (!expansion || changed)
                             && s.demand.as_ref().is_some_and(|d| {
@@ -654,6 +679,7 @@ impl Workspace {
                             cx.notify();
                         }
                         if tick % 4 == 0 {
+                            s.expire_inventories(cx);
                             s.check_disk(w, cx);
                         }
                         if std::mem::take(&mut s.results_changed)
@@ -774,6 +800,9 @@ impl Workspace {
             }
         })
         .detach();
+        if disk::batch_receipt().is_file() {
+            s.show_interrupted(w, cx);
+        }
         if crate::recovery_probe() {
             smoke::recovery(w, cx);
         } else if std::env::args_os()
@@ -782,7 +811,9 @@ impl Workspace {
         {
             smoke::read_probe(w, cx);
         } else if smoke {
-            if std::env::var_os("FOLIO_AUDIT").is_some() {
+            if let Ok(mode) = std::env::var("FOLIO_TAB_PROBE") {
+                smoke::many_tabs(mode, w, cx);
+            } else if std::env::var_os("FOLIO_AUDIT").is_some() {
                 smoke::audit(w, cx);
             } else if std::env::var_os("FOLIO_EDIT_TEST").is_some() {
                 smoke::edit_test(w, cx);
@@ -1055,109 +1086,127 @@ impl Workspace {
                 }
                 editor
             });
-            let events = cx.subscribe_in(&editor, w, |s, editor, event: &InputEvent, w, cx| {
-                let Some(i) = s
-                    .tabs
-                    .iter()
-                    .position(|t| t.editor.as_ref() == Some(editor))
-                else {
-                    return;
-                };
-                if matches!(event, InputEvent::Focus) {
-                    if s.active != Some(i) {
-                        if s.secondary.as_ref() != Some(&s.tabs[i].path) {
-                            s.primary = Some(s.tabs[i].path.clone());
+            let mut previous_lines = editor.read(cx).text().lines_len();
+            let events =
+                cx.subscribe_in(&editor, w, move |s, editor, event: &InputEvent, w, cx| {
+                    let Some(i) = s
+                        .tabs
+                        .iter()
+                        .position(|t| t.editor.as_ref() == Some(editor))
+                    else {
+                        return;
+                    };
+                    if matches!(event, InputEvent::Focus) {
+                        if s.active != Some(i) {
+                            if s.secondary.as_ref() != Some(&s.tabs[i].path) {
+                                s.primary = Some(s.tabs[i].path.clone());
+                            }
+                            s.active = Some(i);
+                            s.follow_search_scope(w, cx);
+                            s.follow_file();
+                            s.refresh_outline(cx);
                         }
-                        s.active = Some(i);
-                        s.follow_search_scope(w, cx);
-                        s.follow_file();
-                        s.refresh_outline(cx);
                     }
-                }
-                if matches!(event, InputEvent::Change) && !s.tabs[i].large {
-                    if s.active == Some(i) {
-                        s.refresh_outline(cx);
-                    }
-                    let t = &mut s.tabs[i];
-                    if s.transient.as_ref() == Some(&t.path) {
-                        s.transient = None;
-                    }
-                    t.refresh_dirty(cx);
-                    if t.dirty {
-                        let hit = t.location(cx);
-                        if s.edit_trail
-                            .first()
-                            .is_some_and(|h| h.path == hit.path && h.line == hit.line)
-                        {
-                            s.edit_trail[0].col = hit.col;
+                    if matches!(event, InputEvent::Change) && !s.tabs[i].large {
+                        if s.active == Some(i) {
+                            s.refresh_outline(cx);
+                        }
+                        let t = &mut s.tabs[i];
+                        if s.transient.as_ref() == Some(&t.path) {
+                            s.transient = None;
+                        }
+                        let text = editor.read(cx).text();
+                        let lines = text.lines_len();
+                        if previous_lines != lines {
+                            editing::move_marks(&mut s.marks, &t.path, text, previous_lines);
+                            previous_lines = lines;
+                        }
+                        let first_change = !t.dirty;
+                        t.refresh_dirty(cx);
+                        if t.dirty {
+                            let hit = t.location(cx);
+                            if s.edit_trail
+                                .first()
+                                .is_some_and(|h| h.path == hit.path && h.line == hit.line)
+                            {
+                                s.edit_trail[0].col = hit.col;
+                            } else {
+                                s.edit_trail
+                                    .retain(|h| h.path != hit.path || h.line != hit.line);
+                                s.edit_trail.insert(0, hit);
+                                s.edit_trail.truncate(128);
+                            }
+                        }
+                        if matches!(s.mode, Search | Symbols | Refs) {
+                            s.results_changed = true;
+                        }
+                        let p = t.path.clone();
+                        let interval = if t.editor().read(cx).text().len() <= 256 * 1024 {
+                            if first_change { 0 } else { 65 }
                         } else {
-                            s.edit_trail
-                                .retain(|h| h.path != hit.path || h.line != hit.line);
-                            s.edit_trail.insert(0, hit);
-                            s.edit_trail.truncate(128);
-                        }
-                    }
-                    if matches!(s.mode, Search | Symbols | Refs) {
-                        s.results_changed = true;
-                    }
-                    let p = t.path.clone();
-                    if s.pending.insert(p.clone()) {
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(275))
-                                .await;
-                            let Ok(Some((editor, rev, baseline, endings, rope))) =
-                                this.update(cx, |s, cx| {
-                                    s.pending.remove(&p);
-                                    let t = s
-                                        .tabs
-                                        .iter()
-                                        .find(|t| t.path == p && t.dirty && t.editor.is_some())?;
-                                    Some((
-                                        t.editor().clone(),
-                                        t.revision,
-                                        t.original.clone(),
-                                        t.endings.clone(),
-                                        t.editor().read(cx).text().clone(),
-                                    ))
-                                })
-                            else {
-                                return;
-                            };
-                            let dst = disk::draft(&p);
-                            let target = dst.clone();
-                            let result = cx
-                                .background_executor()
-                                .spawn(async move {
-                                    let data = serde_json::to_vec(&Draft {
-                                        original: baseline,
-                                        body: endings.encode(rope.to_string()),
-                                    })?;
-                                    disk::prepare_profile(&target, &data)
-                                })
-                                .await;
-                            let _ = this.update(cx, |s, cx| {
-                                if let Some(t) = s.tabs.iter().find(|t| {
-                                    t.editor.as_ref() == Some(&editor)
-                                        && t.path == p
-                                        && t.dirty
-                                        && t.revision == rev
-                                }) {
-                                    match result.and_then(|f| Ok(f.persist(&dst)?)) {
-                                        Ok(_) => t.backed.set(Some(rev)),
-                                        Err(e) => {
-                                            s.error(e);
-                                            cx.notify();
+                            180
+                        };
+                        if s.pending.insert(p.clone()) {
+                            cx.spawn(async move |this, cx| {
+                                if interval != 0 {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(interval))
+                                        .await;
+                                }
+                                let Ok(Some((editor, rev, baseline, endings, rope))) =
+                                    this.update(cx, |s, cx| {
+                                        s.pending.remove(&p);
+                                        let t = s.tabs.iter().find(|t| {
+                                            t.path == p && t.dirty && t.editor.is_some()
+                                        })?;
+                                        Some((
+                                            t.editor().clone(),
+                                            t.revision,
+                                            t.original.clone(),
+                                            t.endings.clone(),
+                                            t.editor().read(cx).text().clone(),
+                                        ))
+                                    })
+                                else {
+                                    return;
+                                };
+                                let dst = disk::draft(&p);
+                                let target = dst.clone();
+                                let result = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        let data = serde_json::to_vec(&Draft {
+                                            original: baseline,
+                                            body: endings.encode(rope.to_string()),
+                                        })?;
+                                        disk::prepare_profile(&target, &data)
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |s, cx| {
+                                    if let Some(t) = s.tabs.iter().find(|t| {
+                                        t.editor.as_ref() == Some(&editor)
+                                            && t.path == p
+                                            && t.dirty
+                                            && t.revision == rev
+                                    }) {
+                                        match result.and_then(|f| Ok(f.persist(&dst)?)) {
+                                            Ok(_) => {
+                                                t.backed.set(Some(rev));
+                                                cx.notify()
+                                            }
+                                            Err(e) => {
+                                                s.error(e);
+                                                cx.notify();
+                                            }
                                         }
                                     }
-                                }
-                            });
-                        })
-                        .detach();
+                                });
+                            })
+                            .detach();
+                        }
                     }
-                }
-                cx.notify();
-            });
+                    cx.notify();
+                });
             let source = if dirty {
                 recovered_disk
             } else if !large && editor.read(cx).text().len() <= 4 * 1024 * 1024 {
@@ -1184,6 +1233,7 @@ impl Workspace {
                 large,
                 endings,
                 edited: dirty,
+                parked: false,
                 revision: 0,
                 backed: Default::default(),
                 saving: false,

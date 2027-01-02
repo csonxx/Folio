@@ -457,6 +457,27 @@ pub(super) fn exercise(w: &mut Window, cx: &mut Context<Workspace>) {
                             start.elapsed().as_secs()
                         );
                     }
+                    let external = s.roots[0].join("soak-external.go");
+                    match n % 240 {
+                        4 => fs::write(&external, "package trial\nfunc Created() {}").unwrap(),
+                        34 => fs::write(&external, "package trial\nfunc Changed() {}").unwrap(),
+                        64 => fs::remove_file(&external).unwrap(),
+                        84 => {
+                            s.action(Search, w, cx);
+                            s.query.update(cx, |e, cx| e.set_value("fixture", w, cx));
+                            s.filter(w, cx);
+                        }
+                        98 => {
+                            assert!(
+                                !s.busy && s.hits.len() >= 10,
+                                "{} hits, {}",
+                                s.hits.len(),
+                                s.info
+                            );
+                            s.action(Explorer, w, cx);
+                        }
+                        _ => {}
+                    }
                     if n % 20 == 0 {
                         s.action(Files, w, cx)
                     }
@@ -820,11 +841,16 @@ pub(super) fn read_probe(w: &mut Window, cx: &mut Context<Workspace>) {
             source
         }).unwrap();
         let tail=source.components().rev().take(2).map(|v|v.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>();
-        for (mode,all,term) in [
+        let repeats=std::env::var("FOLIO_PROBE_REPEATS").ok().and_then(|s|s.parse::<usize>().ok()).unwrap_or(0).min(1000);
+        let mut cases=vec![
             (Definition,false,String::new()),(Refs,false,String::new()),(Refs,true,String::new()),
-            (Files,true,format!("{}/{}",tail[1],tail[0])),(Search,false,query.clone()),(Search,true,query.clone()),
+            (Files,true,format!("{}/{}",tail[1],tail[0])),(Search,false,query.clone()),(Search,true,query.clone()),(Search,true,query.clone()),
             (Symbols,false,query.clone()),(Symbols,true,query.clone()),(Symbols,true,query.clone()),(Files,true,format!("{}/{}",tail[1],tail[0]))
-        ]{
+        ];
+        for _ in 0..repeats {
+            cases.extend([(Files,true,format!("{}/{}",tail[1],tail[0])),(Symbols,true,query.clone()),(Search,true,query.clone())]);
+        }
+        for (mode,all,term) in cases {
             let started=std::time::Instant::now();
             println!("start {:?} all={all} {:?}",mode,start.elapsed());
             this.update_in(cx,|s,w,cx|{
@@ -837,22 +863,24 @@ pub(super) fn read_probe(w: &mut Window, cx: &mut Context<Workspace>) {
             }).unwrap();
             let mut first=None;
             loop{
-                cx.background_executor().timer(Duration::from_millis(25)).await;
+                cx.background_executor().timer(Duration::from_millis(5)).await;
                 let (busy,more,count,found)=this.update(cx,|s,_|(
                     s.busy,s.demand.as_ref().is_some_and(|d|d.indexing),s.hits.len(),s.hits.iter().any(|h|h.path==source)
                 )).unwrap();
                 if count>0 && first.is_none(){first=Some(started.elapsed())}
                 if !busy && !more {
+                    this.update(cx,|s,_|{println!("sample {}",serde_json::json!({"mode":format!("{mode:?}"),"all":all,"count":count,"first_us":first.map(|d|d.as_micros()),"total_us":started.elapsed().as_micros(),"limited":count>=s.limit,"included":found,"changed":s.results_changed}));}).unwrap();
                     println!("end {mode:?} all={all} hits={count} includes_source={found} first={first:?} total={:?}",started.elapsed());
                     break
                 }
                 assert!(started.elapsed().as_secs()<240,"probe timeout {mode:?}");
             }
-            cx.background_executor().timer(Duration::from_millis(300)).await;
+            cx.background_executor().timer(Duration::from_millis(if repeats>0{50}else{300})).await;
         }
         this.update_in(cx,|s,w,cx|s.action(Explorer,w,cx)).unwrap();
         println!("idle {:?}",start.elapsed());
-        cx.background_executor().timer(Duration::from_secs(30)).await;
+        let idle=std::env::var("FOLIO_PROBE_IDLE").ok().and_then(|s|s.parse().ok()).unwrap_or(30);
+        cx.background_executor().timer(Duration::from_secs(idle)).await;
         this.update(cx,|_,cx|cx.quit()).unwrap();
     }).detach();
 }
@@ -1167,6 +1195,10 @@ pub(super) fn recovery(w: &mut Window, cx: &mut Context<Workspace>) {
                 p
             })
             .unwrap();
+        if std::env::var_os("FOLIO_RACE").is_some() {
+            println!("edited");
+            std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        }
         for _ in 0..200 {
             cx.background_executor()
                 .timer(Duration::from_millis(20))
@@ -1181,6 +1213,113 @@ pub(super) fn recovery(w: &mut Window, cx: &mut Context<Workspace>) {
             }
         }
         panic!("no draft");
+    })
+    .detach();
+}
+
+pub(super) fn many_tabs(mode: String, w: &mut Window, cx: &mut Context<Workspace>) {
+    cx.spawn_in(w, async move |this, cx| {
+        assert!(matches!(mode.as_str(), "read" | "save" | "dirty"));
+        let dir = this.update(cx, |s, _| s.roots[0].clone()).unwrap();
+        let body =
+            "package fixture\n".to_string() + &"// 中文 abcdefghijklmnopqrstuvwxyz\n".repeat(950);
+        for i in 0..200 {
+            fs::write(dir.join(format!("trial{i}.go")), &body).unwrap();
+        }
+        for round in 0..3 {
+            for i in 0..200 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                this.update_in(cx, |s, w, cx| {
+                    let p = dir.join(format!("trial{i}.go"));
+                    s.open(Hit::file(p.clone()), false, w, cx);
+                    let t = s.current().unwrap();
+                    assert_eq!(t.path, p);
+                    if mode != "read" {
+                        let old = t.body(cx);
+                        if round > 0 {
+                            assert!(old.starts_with(&format!("// {i} {}\n", round - 1)));
+                        }
+                        t.editor().update(cx, |e, cx| {
+                            e.replace_ranges([(0..0, format!("// {i} {round}\n"))], w, cx)
+                        });
+                        let t = &mut s.tabs[s.active.unwrap()];
+                        t.refresh_dirty(cx);
+                        if mode == "save" {
+                            t.write(cx).unwrap();
+                        }
+                    }
+                })
+                .unwrap()
+            }
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            this.update_in(cx, |s, w, cx| {
+                let p = dir.join("trial0.go");
+                s.open(Hit::file(p.clone()), false, w, cx);
+                if mode != "read" {
+                    assert!(
+                        s.current()
+                            .unwrap()
+                            .body(cx)
+                            .starts_with(&format!("// 0 {round}\n"))
+                    );
+                }
+                if mode == "save" {
+                    assert_eq!(
+                        s.current().unwrap().body(cx),
+                        fs::read_to_string(&p).unwrap()
+                    );
+                }
+                if mode == "dirty" {
+                    assert_eq!(
+                        s.current().unwrap().body(cx),
+                        disk::recovered(&p).unwrap().unwrap().body
+                    );
+                }
+                println!(
+                    "round={round} loaded={} dirty={}",
+                    s.tabs.iter().filter(|t| t.editor.is_some()).count(),
+                    s.tabs.iter().filter(|t| t.dirty).count()
+                );
+            })
+            .unwrap();
+        }
+        if mode == "save" {
+            for redo in [false, true] {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                this.update_in(cx, |_, w, cx| {
+                    // A hidden window receives no display ticks. Materialize the focused
+                    // editor's dispatch tree before sending the normal undo/redo actions.
+                    w.defer(cx, move |w, cx| {
+                        w.draw(cx).clear(cx);
+                        if redo {
+                            w.dispatch_action(Box::new(gpui_kit::component::input::Redo), cx)
+                        } else {
+                            w.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx)
+                        }
+                    });
+                })
+                .unwrap();
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                this.update(cx, |s, cx| {
+                    let body = s.current().unwrap().body(cx);
+                    let expected = if redo { "// 0 2\n" } else { "// 0 1\n" };
+                    assert!(
+                        body.starts_with(expected),
+                        "redo={redo} first line {:?}",
+                        body.lines().next()
+                    );
+                })
+                .unwrap();
+            }
+            println!("undo/redo OK");
+        }
+        this.update(cx, |_, cx| cx.quit()).unwrap();
     })
     .detach();
 }

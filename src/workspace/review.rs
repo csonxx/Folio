@@ -6,13 +6,23 @@ pub(super) struct Edit {
     after: String,
     pub(super) row: usize,
 }
-fn replace(body: &str, re: &regex::Regex, value: &str) -> anyhow::Result<String> {
+fn replace(
+    body: &str,
+    re: &regex::Regex,
+    value: &str,
+    mut positions: HashMap<(usize, usize), bool>,
+) -> anyhow::Result<String> {
     // Text search is line-based. Preserve original line boundaries.
     let mut result = String::new();
-    for row in body.split_inclusive('\n') {
+    for (line, row) in body.split_inclusive('\n').enumerate() {
         let text = row.trim_end_matches(['\r', '\n']);
         let mut from = 0;
         for m in re.find_iter(text) {
+            match positions.remove(&(line, m.start())) {
+                Some(true) => {}
+                Some(false) => continue,
+                None => anyhow::bail!("Matches changed. Search again."),
+            }
             anyhow::ensure!(
                 result.len() + m.start() - from + value.len() <= 16 * 1024 * 1024,
                 "Replacement exceeds 16 MiB"
@@ -28,9 +38,36 @@ fn replace(body: &str, re: &regex::Regex, value: &str) -> anyhow::Result<String>
         result.len() <= 16 * 1024 * 1024,
         "Replacement exceeds 16 MiB"
     );
+    anyhow::ensure!(positions.is_empty(), "Matches changed. Search again.");
     Ok(result)
 }
 impl Workspace {
+    pub(super) fn show_interrupted(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let title = self.t(InterruptedBatch);
+        let legend = self.t(BatchStates);
+        cx.spawn_in(w, async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async { disk::interrupted_report() })
+                .await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                match report {
+                    Ok(body) => {
+                        s.secondary = None;
+                        s.preview = Some((
+                            title.into(),
+                            cx.new(|cx| {
+                                EditorState::new(w, cx).default_value(format!("{legend}\n\n{body}"))
+                            }),
+                        ));
+                    }
+                    Err(e) => s.error(e),
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+    }
     pub(super) fn review(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.mode != Search || self.hits.is_empty() {
             return;
@@ -73,6 +110,13 @@ impl Workspace {
             .filter(|t| paths.contains(&t.path) && t.dirty)
             .filter_map(|t| Some((t.path.clone(), t.snapshot(cx)?)))
             .collect::<HashMap<_, _>>();
+        let mut positions: HashMap<PathBuf, HashMap<(usize, usize), bool>> = HashMap::new();
+        for h in &self.grouped {
+            positions.entry(h.path.clone()).or_default().insert(
+                (h.line, h.col),
+                !self.skipped.contains(&(h.path.clone(), h.line, h.col)),
+            );
+        }
         self.remember_search(cx);
         self.cancel_query();
         let seq = self.seq;
@@ -97,7 +141,12 @@ impl Workspace {
                         } else {
                             fs::read_to_string(&path)?.replace("\r\n", "\n")
                         };
-                        let new = replace(&old, &re, &value)?;
+                        let new = replace(
+                            &old,
+                            &re,
+                            &value,
+                            positions.remove(&path).unwrap_or_default(),
+                        )?;
                         if old == new {
                             continue;
                         }
@@ -313,6 +362,9 @@ impl Workspace {
                     }
                     Err(e) => {
                         s.check_disk(w, cx);
+                        if disk::batch_receipt().is_file() {
+                            s.show_interrupted(w, cx);
+                        }
                         s.error(e);
                     }
                 }
@@ -393,7 +445,24 @@ impl Workspace {
 #[core::prelude::v1::test]
 fn preserves_line_endings_and_literal_dollars() {
     assert_eq!(
-        replace("a\r\na", &regex::Regex::new("^a").unwrap(), "$1").unwrap(),
+        replace(
+            "a\r\na",
+            &regex::Regex::new("^a").unwrap(),
+            "$1",
+            HashMap::from([((0, 0), true), ((1, 0), true)])
+        )
+        .unwrap(),
         "$1\r\n$1"
     );
+}
+
+#[core::prelude::v1::test]
+fn select_second_only() {
+    let re = regex::Regex::new("abc").unwrap();
+    let selected = HashMap::from([((0, 4), false), ((0, 8), true), ((0, 12), false)]);
+    assert_eq!(
+        replace("中 abc abc abc\r\n", &re, "Z", selected.clone()).unwrap(),
+        "中 abc Z abc\r\n"
+    );
+    assert!(replace("abc", &re, "Z", selected).is_err());
 }

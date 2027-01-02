@@ -428,6 +428,17 @@ impl Workspace {
                 }
             });
             g.current = remap(&g.current).unwrap_or_default();
+            for history in [&mut g.back, &mut g.forward] {
+                history.retain_mut(|h| {
+                    if let Some(p) = remap(&h.path) {
+                        h.path = p;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            g.primary = g.primary.as_deref().and_then(remap);
             g.secondary = g.secondary.as_deref().and_then(remap);
         }
         self.groups.retain(|g| !g.tabs.is_empty());

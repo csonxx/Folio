@@ -105,6 +105,69 @@ fn local_dir(path: &Path, import: &str) -> Option<PathBuf> {
             best = Some((left.len(), root.join(right), tail));
         }
     }
+    // Search only explicitly listed sibling modules of this checkout.
+    if let Some(dir) = root
+        .ancestors()
+        .take_while(|p| p.starts_with(logical))
+        .find(|p| p.join("go.work").is_file())
+        && let Ok(work) = fs::read_to_string(dir.join("go.work"))
+    {
+        let mut group = false;
+        for line in work.lines() {
+            let s = line.split("//").next()?.trim();
+            if s == "use (" {
+                group = true;
+                continue;
+            }
+            if s == ")" {
+                group = false;
+                continue;
+            }
+            let Some(item) = s.strip_prefix("use ").or_else(|| group.then_some(s)) else {
+                continue;
+            };
+            let item = item.trim_matches('"');
+            if item.is_empty() || Path::new(item).is_absolute() {
+                continue;
+            }
+            let Ok(folder) = dir.join(item).canonicalize() else {
+                continue;
+            };
+            if !folder.starts_with(&boundary)
+                || folder
+                    .ancestors()
+                    .take_while(|p| *p != boundary)
+                    .any(|p| p.join(".git").exists())
+            {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(folder.join("go.mod")) else {
+                continue;
+            };
+            let Some(name) = content
+                .lines()
+                .find_map(|s| s.trim().strip_prefix("module "))
+                .and_then(|s| s.split_whitespace().next())
+            else {
+                continue;
+            };
+            let name = name.trim_matches('"');
+            if let Some(tail) = relative(name)
+                && best.as_ref().is_none_or(|(n, _, _)| name.len() > *n)
+            {
+                best = Some((name.len(), folder, tail));
+            }
+        }
+    }
+    if best.is_none()
+        && import
+            .split('/')
+            .all(|p| !p.is_empty() && p != "." && p != "..")
+        && !import.contains([':', '\\'])
+        && root.join("vendor").join(import).is_dir()
+    {
+        best = Some((0, root.join("vendor"), import));
+    }
     let (_, dest, tail) = best?;
     if tail.starts_with('/')
         || tail.contains(['\\', ':'])
@@ -210,7 +273,7 @@ pub(super) fn matches_import(path: &Path, src: &str, start: usize, target: &Path
     let Some(tree) = parse("go", src) else {
         return false;
     };
-    let Some((recv, _)) = qualifier(&tree, src, start) else {
+    let Some((recv, false)) = qualifier(&tree, src, start) else {
         return false;
     };
     package_dir(path, src, &tree, recv).is_some_and(|d| target.parent() == Some(d.as_path()))
@@ -225,6 +288,11 @@ pub(super) fn resolve(
     let tree = parse("go", src)?;
     let (recv, chain) = qualifier(&tree, src, start)?;
     let dir = package_dir(path, src, &tree, recv)?;
+    if let Some(pos) = src[..start].rfind(recv)
+        && local_binding(path, src, pos, recv).is_some()
+    {
+        return None;
+    }
     if let Some(idx) = indices.iter().find(|i| dir.starts_with(&i.root)) {
         let mut saved = idx.scoped(name, true, Some(&dir)).ok()?;
         saved.retain(|h| {
@@ -310,6 +378,15 @@ pub(super) fn resolve(
 // A declaration in a sibling block or another closure cannot bind this use.
 pub(super) fn local_binding(path: &Path, src: &str, start: usize, name: &str) -> Option<Hit> {
     let tree = parse("go", src)?;
+    binding_in(&tree, path, src, start, name)
+}
+fn binding_in(
+    tree: &tree_sitter::Tree,
+    path: &Path,
+    src: &str,
+    start: usize,
+    name: &str,
+) -> Option<Hit> {
     let mut scope = tree
         .root_node()
         .descendant_for_byte_range(start, start + name.len())?;
@@ -413,4 +490,72 @@ fn lexical_shadowing() {
             definitions(Path::new("main.go"), &src, src.rfind("Run()").unwrap(), &[]).unwrap();
         assert_eq!(hits[0].line, line, "{code}");
     }
+}
+
+// A receiver hint is valid only for a simple, locally typed binding.
+// Resolve through the lexical declaration, so an inner variable wins.
+pub(super) fn receiver(src: &str, at: usize) -> Option<String> {
+    let tree = parse("go", src)?;
+    receiver_in(&tree, src, at)
+}
+pub(super) fn receiver_in(tree: &tree_sitter::Tree, src: &str, at: usize) -> Option<String> {
+    let node = tree.root_node().descendant_for_byte_range(at, at + 1)?;
+    if let Some(method) = node
+        .parent()
+        .filter(|p| p.kind() == "method_declaration" && field(*p, "name") == Some(node))
+    {
+        return Some(owner(method, src));
+    }
+    let selector = node
+        .parent()
+        .filter(|p| p.kind() == "selector_expression")?;
+    let var = field(selector, "operand").filter(|v| v.kind() == "identifier")?;
+    let id = binding_in(tree, Path::new(""), src, var.start_byte(), text(var, src))?;
+    let pos = tree_sitter::Point::new(id.line, id.col);
+    let mut d = tree
+        .root_node()
+        .descendant_for_point_range(pos, pos)?
+        .parent()?;
+    if d.kind() == "expression_list" {
+        d = d.parent()?;
+    }
+    let raw = match d.kind() {
+        "parameter_declaration" | "var_spec" => text(field(d, "type")?, src),
+        "short_var_declaration" if field(d, "left")?.named_child_count() == 1 => {
+            text(field(d, "right")?, src)
+                .trim_start_matches('&')
+                .split_once('{')?
+                .0
+        }
+        _ => return None,
+    };
+    let name = raw.trim_start_matches('*').split('[').next()?.trim();
+    (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')).then(|| name.into())
+}
+#[test]
+fn explicit_receiver_and_siblings() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    for path in [".git", "app", "lib", "lib/api", "app/vendor/third/example"] {
+        fs::create_dir_all(root.join(path))?;
+    }
+    fs::write(root.join("go.work"), "go 1.23\nuse (\n ./app\n ./lib\n)\n")?;
+    fs::write(root.join("app/go.mod"), "module app")?;
+    fs::write(root.join("lib/go.mod"), "module common")?;
+    let path = root.join("app/main.go");
+    assert_eq!(local_dir(&path, "common/api"), Some(root.join("lib/api")));
+    assert_eq!(
+        local_dir(&path, "third/example"),
+        Some(root.join("app/vendor/third/example"))
+    );
+    fs::create_dir(root.join("lib/.git"))?;
+    assert!(local_dir(&path, "common/api").is_none());
+    let src = "package x\nfunc use(a *UserService,b OrderService){ a.GetByID(); b.GetByID(); { a := &ProductService{}; a.GetByID() } }";
+    for ((at, _), kind) in
+        src.match_indices("GetByID")
+            .zip(["UserService", "OrderService", "ProductService"])
+    {
+        assert_eq!(receiver(src, at).as_deref(), Some(kind));
+    }
+    Ok(())
 }

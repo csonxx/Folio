@@ -15,6 +15,8 @@ pub(super) struct Shell {
     _pty: Box<dyn portable_pty::MasterPty + Send>,
     parser: vt100::Parser,
     pub focus: FocusHandle,
+    owner: WeakEntity<Workspace>,
+    exit: Option<String>,
     done: bool,
 }
 impl Drop for Shell {
@@ -26,6 +28,7 @@ impl Drop for Shell {
 impl Shell {
     pub fn start(
         dir: PathBuf,
+        argv: &[String],
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> anyhow::Result<Entity<Self>> {
@@ -35,13 +38,21 @@ impl Shell {
             pixel_width: 0,
             pixel_height: 0,
         })?;
-        let mut cmd = CommandBuilder::new(std::env::var_os("SHELL").unwrap_or_else(|| {
-            if cfg!(windows) {
-                "powershell.exe".into()
-            } else {
-                "/bin/sh".into()
-            }
-        }));
+        let owner = cx.weak_entity();
+        let started = std::time::Instant::now();
+        let mut cmd = if let Some((program, args)) = argv.split_first() {
+            let mut c = CommandBuilder::new(program);
+            c.args(args);
+            c
+        } else {
+            CommandBuilder::new(std::env::var_os("SHELL").unwrap_or_else(|| {
+                if cfg!(windows) {
+                    "powershell.exe".into()
+                } else {
+                    "/bin/sh".into()
+                }
+            }))
+        };
         cmd.cwd(&dir);
         cmd.env("TERM", "xterm-256color");
         let mut reader = pair.master.try_clone_reader()?;
@@ -82,6 +93,13 @@ impl Shell {
                     }
                 }
                 let _ = this.update(cx, |s, cx| {
+                    s.exit = s.child.try_wait().ok().flatten().map(|status| {
+                        format!(
+                            "■ {} · {:.2}s",
+                            status.exit_code(),
+                            started.elapsed().as_secs_f32()
+                        )
+                    });
                     s.done = true;
                     cx.notify()
                 });
@@ -100,6 +118,8 @@ impl Shell {
                     3000,
                 ),
                 focus,
+                owner,
+                exit: None,
                 done: false,
             }
         }))
@@ -281,6 +301,35 @@ impl Render for Shell {
                 cx.listener(|s, e: &MouseDownEvent, w, cx| {
                     s.focus.focus(w, cx);
                     let p = s.cell_at(e.position);
+                    if e.modifiers.platform || e.modifiers.control {
+                        let screen = s.parser.screen();
+                        let row = screen.contents_between(p.0, 0, p.0, screen.size().1.get());
+                        if let Some((path, line, col)) = source_link(&row, &s.dir) {
+                            let owner = s.owner.clone();
+                            w.defer(cx, move |w, cx| {
+                                let _ = owner.update(cx, |ws, cx| {
+                                    if let Some(tab) = ws.current() {
+                                        ws.back.push(tab.location(cx));
+                                        ws.forward.clear();
+                                    }
+                                    ws.open_position(
+                                        Hit {
+                                            path,
+                                            line,
+                                            col,
+                                            ..Default::default()
+                                        },
+                                        true,
+                                        None,
+                                        w,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                });
+                            });
+                            return;
+                        }
+                    }
                     s.selection = Some((p, p));
                     cx.notify();
                 }),
@@ -350,7 +399,156 @@ impl Render for Shell {
                 },
             )
             .when(self.done, |d| {
-                d.child(div().absolute().top_1().right_3().child("■"))
+                d.child(
+                    div()
+                        .absolute()
+                        .top_1()
+                        .right_3()
+                        .bg(cx.theme().background)
+                        .child(self.exit.clone().unwrap_or_else(|| "■".to_string())),
+                )
             })
     }
+}
+
+#[derive(Clone)]
+pub(super) struct Run {
+    dir: PathBuf,
+    argv: Vec<String>,
+}
+fn source_link(row: &str, dir: &Path) -> Option<(PathBuf, usize, usize)> {
+    let colon =
+        regex::Regex::new(r#"((?:[A-Za-z]:)?[^\s():"]+\.\w+):([0-9]+)(?::([0-9]+))?"#).ok()?;
+    let python = regex::Regex::new(r#"File "([^"]+)", line (\d+)"#).ok()?;
+    let m = python.captures(row).or_else(|| colon.captures(row))?;
+    let p = dir.join(&m[1]).canonicalize().ok()?;
+    if !p.is_file() {
+        return None;
+    }
+    Some((
+        p,
+        m[2].parse::<usize>().ok()?.checked_sub(1)?,
+        m.get(3)
+            .and_then(|v| v.as_str().parse::<usize>().ok())
+            .unwrap_or(1)
+            .saturating_sub(1),
+    ))
+}
+impl Workspace {
+    pub(super) fn confirm_run(
+        &mut self,
+        action: Msg,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let run = if action == Rerun {
+            self.last_run
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("{}", self.t(RunTest)))?
+        } else {
+            let Some(tab) = self.current() else {
+                return Ok(());
+            };
+            let path = &tab.path;
+            anyhow::ensure!(path.is_file() && !disk::scratch(path), "{}", self.t(Save));
+            let here = path.parent().unwrap();
+            let root = self
+                .root()
+                .filter(|r| path.starts_with(r))
+                .unwrap_or_else(|| here.to_owned());
+            let dir = match language(path) {
+                "python" | "dart" => here
+                    .ancestors()
+                    .take_while(|d| d.starts_with(&root))
+                    .find(|d| {
+                        ["pyproject.toml", "pubspec.yaml", "pytest.ini", ".git"]
+                            .iter()
+                            .any(|name| d.join(name).exists())
+                    })
+                    .unwrap_or(here),
+                _ => here,
+            }
+            .to_owned();
+            let file = format!("./{}", path.strip_prefix(&dir)?.to_string_lossy());
+            let argv = match (language(path), action) {
+                ("go", RunTest) => vec!["go", "test", "."],
+                ("python", RunTest) => vec!["python3", "-m", "pytest", &file],
+                ("dart", RunTest) => vec!["dart", "test", &file],
+                ("rust", RunTest) => vec!["cargo", "test"],
+                ("go", RunFile) => vec!["go", "run", &file],
+                ("python", RunFile) => vec!["python3", &file],
+                ("dart", RunFile) => vec!["dart", "run", &file],
+                ("javascript", RunFile) => vec!["node", &file],
+                _ => anyhow::bail!("{} · {}", self.t(action), language(path)),
+            }
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            Run { dir, argv }
+        };
+        let clean = |ws: &Self| {
+            !ws.tabs
+                .iter()
+                .any(|t| t.path.starts_with(&run.dir) && (t.dirty || t.saving || t.conflict))
+        };
+        anyhow::ensure!(clean(self), "{}", self.t(Unsaved));
+        let rx = w.prompt(
+            PromptLevel::Warning,
+            self.t(action),
+            Some(&format!("{}\n{:?}", run.dir.display(), run.argv)),
+            &[self.t(Cancel), self.t(action)],
+            cx,
+        );
+        cx.spawn_in(w, async move |this, cx| {
+            if let Ok(1) = rx.await {
+                let _ = this.update_in(cx, |s, w, cx| {
+                    if s.tabs.iter().any(|t| {
+                        t.path.starts_with(&run.dir) && (t.dirty || t.saving || t.conflict)
+                    }) {
+                        s.error(s.t(Unsaved));
+                        return;
+                    }
+                    match Shell::start(run.dir.clone(), &run.argv, w, cx) {
+                        Ok(sh) => {
+                            if let Some(old) = s.shell.replace(sh)
+                                && !(old.read(cx).done && s.last_run.is_some())
+                            {
+                                s.shells.push(old)
+                            }
+                            s.last_run = Some(run);
+                            s.terminal_visible = true;
+                        }
+                        Err(e) => s.error(e),
+                    }
+                    cx.notify()
+                });
+            }
+        })
+        .detach();
+        Ok(())
+    }
+}
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn terminal_diagnostics() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (file, msg, line, col) in [
+        ("main.go", "  ./main.go:11:4: nope", 10, 3),
+        (
+            "test file.py",
+            r#" File "test file.py", line 5, in f"#,
+            4,
+            0,
+        ),
+        ("app.dart", "(app.dart:3:8)", 2, 7),
+    ] {
+        let path = dir.path().join(file);
+        fs::write(&path, "")?;
+        assert_eq!(
+            source_link(msg, dir.path()),
+            Some((path.canonicalize()?, line, col))
+        );
+    }
+    assert!(source_link("https://host/none.go:20", dir.path()).is_none());
+    Ok(())
 }

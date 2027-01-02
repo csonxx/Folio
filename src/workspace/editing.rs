@@ -166,3 +166,52 @@ fn editorconfig_overrides_and_transformations() {
     assert_eq!(transform("a \t\n \n", TrimLines), "a\n\n");
     assert_eq!(transform("straße", Uppercase), "STRASSE");
 }
+
+// Move a bookmark only when its original text identifies the shifted line.
+// On ambiguous edits keep the prior context in the bookmark menu.
+pub(super) fn move_marks(
+    marks: &mut [Hit],
+    path: &Path,
+    text: &gpui_kit::component::input::Rope,
+    previous: usize,
+) {
+    let lines = text.lines_len();
+    for mark in marks
+        .iter_mut()
+        .filter(|m| m.path == path && !m.detail.is_empty())
+    {
+        let shifted = mark
+            .line
+            .saturating_add_signed(lines as isize - previous as isize);
+        let matches = |n: usize| {
+            n < lines
+                && text
+                    .slice_line(n)
+                    .chars()
+                    .take(160)
+                    .collect::<String>()
+                    .trim()
+                    == mark.detail
+        };
+        if !matches(mark.line) && matches(shifted) {
+            mark.line = shifted
+        }
+    }
+}
+#[cfg(test)]
+#[core::prelude::v1::test]
+fn bookmark_tracks_context() {
+    use gpui_kit::component::input::Rope;
+    let p = Path::new("x.py");
+    let mut m = [Hit {
+        line: 1,
+        detail: "def watch():".into(),
+        ..Hit::file(p.to_owned())
+    }];
+    move_marks(&mut m, p, &Rope::from("a\nb\nc\ndef watch():\n body"), 3);
+    assert_eq!(m[0].line, 3);
+    move_marks(&mut m, p, &Rope::from("a\ndef watch():\n body"), 5);
+    assert_eq!(m[0].line, 1);
+    move_marks(&mut m, p, &Rope::from("a\nb\nc"), 3);
+    assert_eq!(m[0].detail, "def watch():");
+}

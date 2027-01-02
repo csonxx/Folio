@@ -13,6 +13,12 @@ pub struct TabGroup {
     pub tabs: Vec<Hit>,
     pub current: PathBuf,
     pub secondary: Option<PathBuf>,
+    #[serde(default)]
+    pub primary: Option<PathBuf>,
+    #[serde(default)]
+    pub back: Vec<Hit>,
+    #[serde(default)]
+    pub forward: Vec<Hit>,
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -584,6 +590,67 @@ impl BatchFile {
         })
     }
 }
+pub fn batch_receipt() -> PathBuf {
+    home().join("pending-batch.json")
+}
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    path: PathBuf,
+    before: String,
+    after: String,
+}
+fn batch_report(receipt: &Path) -> Result<String> {
+    let entries: Vec<Entry> = serde_json::from_slice(&fs::read(receipt)?)?;
+    let mut lines = vec![];
+    for entry in entries {
+        let state = match read(&entry.path) {
+            Ok((s, false)) if hash(&s) == entry.after => "✓",
+            Ok((s, false)) if hash(&s) == entry.before => "−",
+            _ => "?",
+        };
+        lines.push(format!("{state}  {}", entry.path.display()));
+    }
+    Ok(lines.join("\n"))
+}
+pub fn interrupted_report() -> Result<String> {
+    let path = batch_receipt();
+    let report = batch_report(&path)?;
+    // Keep evidence in the profile, never replay writes against a changed checkout.
+    let archive = home().join(format!(
+        "interrupted-{}.json",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    fs::rename(&path, &archive)?;
+    Ok(format!("{}\n\n{report}", archive.display()))
+}
+#[test]
+fn partial_batch_report_is_read_only() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut entries = vec![];
+    for value in ["old", "new", "third"] {
+        let path = d.path().join(value);
+        fs::write(&path, value)?;
+        entries.push(Entry {
+            path,
+            before: hash("old"),
+            after: hash("new"),
+        });
+    }
+    let p = d.path().join("receipt");
+    fs::write(&p, serde_json::to_vec(&entries)?)?;
+    let report = batch_report(&p)?;
+    assert_eq!(
+        report
+            .lines()
+            .map(|s| s.chars().next().unwrap())
+            .collect::<String>(),
+        "−✓?"
+    );
+    assert_eq!(fs::read_to_string(d.path().join("third"))?, "third");
+    Ok(())
+}
 pub fn publish_batch(files: Vec<BatchFile>) -> Result<Vec<String>> {
     for f in &files {
         ensure!(
@@ -592,6 +659,18 @@ pub fn publish_batch(files: Vec<BatchFile>) -> Result<Vec<String>> {
             f.path.display()
         );
     }
+    let receipt = batch_receipt();
+    let entries = files
+        .iter()
+        .map(|f| Entry {
+            path: f.path.clone(),
+            before: f.expected.clone(),
+            after: hash(&f.after),
+        })
+        .collect::<Vec<_>>();
+    let marker = prepare_profile(&receipt, &serde_json::to_vec(&entries)?)?;
+    marker.as_file().sync_all()?;
+    marker.persist_noclobber(&receipt)?;
     let mut done = Vec::<(PathBuf, String, String)>::new();
     for f in files {
         let result = (|| -> Result<()> {
@@ -618,6 +697,9 @@ pub fn publish_batch(files: Vec<BatchFile>) -> Result<Vec<String>> {
             anyhow::bail!("{}", errors.join(" · "));
         }
         done.push((f.path, f.before, f.after));
+    }
+    if let Err(e) = fs::remove_file(receipt) {
+        eprintln!("Folio batch receipt: {e}");
     }
     Ok(done
         .into_iter()
@@ -733,8 +815,44 @@ fn import_is_strict_and_source_is_untouched() {
     assert_eq!(file_location("x:0"), ("x:0", None));
 }
 
+// Only unchanged lines have an unambiguous correspondence in the index.
+fn index_line(diff: &str, line: usize) -> Result<usize> {
+    fn span(field: Option<&str>, sign: char) -> Result<(usize, usize)> {
+        let raw = field
+            .and_then(|v| v.strip_prefix(sign))
+            .ok_or_else(|| anyhow::anyhow!("Invalid diff"))?;
+        let (start, len) = raw.split_once(',').unwrap_or((raw, "1"));
+        let len = len.parse::<usize>()?;
+        Ok((
+            start
+                .parse::<usize>()?
+                .saturating_sub(usize::from(len != 0)),
+            len,
+        ))
+    }
+    let mut mapped = line;
+    for header in diff.lines().filter_map(|s| s.strip_prefix("@@ ")) {
+        let mut parts = header.split_whitespace();
+        let (a, old) = span(parts.next(), '-')?;
+        let (b, new) = span(parts.next(), '+')?;
+        if line < b {
+            break;
+        }
+        ensure!(line >= b + new, "Cursor is in an unstaged edit");
+        mapped = a + old + (line - b - new);
+    }
+    Ok(mapped)
+}
+#[test]
+fn map_unstaged_lines() -> Result<()> {
+    let d = "@@ -2,0 +3,2 @@\n@@ -8,2 +9,0 @@\n";
+    assert!(index_line(d, 2).is_err());
+    assert_eq!(index_line(d, 5)?, 3);
+    assert_eq!(index_line(d, 10)?, 10);
+    Ok(())
+}
 // Apply one Git-generated patch to the index. Keep file modes and other hunks intact.
-pub fn stage_hunk(path: &Path, expected: &str, line: usize) -> Result<String> {
+pub fn stage_hunk(path: &Path, expected: &str, line: usize, reverse: bool) -> Result<String> {
     use std::process::Command;
     ensure!(
         !path.is_symlink() && unchanged(path, expected),
@@ -748,11 +866,48 @@ pub fn stage_hunk(path: &Path, expected: &str, line: usize) -> Result<String> {
     let root = PathBuf::from(top.trim_end_matches(['\n', '\r'])).canonicalize()?;
     let absolute = path.canonicalize()?;
     let rel = absolute.strip_prefix(&root)?;
+    let index_id = || -> Result<Vec<u8>> {
+        let v = Command::new("git")
+            .current_dir(&root)
+            .args(["--literal-pathspecs", "ls-files", "--stage", "-z", "--"])
+            .arg(rel)
+            .output()?;
+        ensure!(
+            v.status.success()
+                && v.stdout
+                    .split(|b| *b == 0)
+                    .filter(|v| !v.is_empty())
+                    .count()
+                    == 1,
+            "No single index entry"
+        );
+        Ok(v.stdout)
+    };
+    let baseline = index_id()?;
+    let line = if reverse {
+        let patch = Command::new("git")
+            .current_dir(&root)
+            .args([
+                "--literal-pathspecs",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--unified=0",
+                "--",
+            ])
+            .arg(rel)
+            .output()?;
+        ensure!(patch.status.success(), "Cannot read unstaged changes");
+        index_line(std::str::from_utf8(&patch.stdout)?, line)?
+    } else {
+        line
+    };
     let diff = Command::new("git")
         .current_dir(&root)
+        .args(["--literal-pathspecs", "diff"])
+        .args(reverse.then_some("--cached"))
         .args([
-            "--literal-pathspecs",
-            "diff",
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
@@ -802,9 +957,12 @@ pub fn stage_hunk(path: &Path, expected: &str, line: usize) -> Result<String> {
         )?;
         std::io::Seek::rewind(&mut input)?;
         ensure!(unchanged(path, expected), "File changed");
+        ensure!(index_id()? == baseline, "Index changed");
         let result = Command::new("git")
             .current_dir(&root)
-            .args(["apply", "--cached", "--whitespace=nowarn", "-"])
+            .args(["apply", "--cached", "--whitespace=nowarn"])
+            .args(reverse.then_some("--reverse"))
+            .arg("-")
             .stdin(input)
             .output()?;
         ensure!(
@@ -826,16 +984,39 @@ fn stage_only_selected_hunk() -> Result<()> {
     let original = (0..30).map(|i| format!("line {i}\n")).collect::<String>();
     fs::write(&path, &original)?;
     git(&root, &["add"], Some(&path))?;
+    git(
+        &root,
+        &[
+            "-c",
+            "user.name=Folio",
+            "-c",
+            "user.email=qa@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=disabled",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+        None,
+    )?;
     let one = original.replace("line 1\n", "中文\n");
     let both = one.replace("line 27\n", "modified\n");
     fs::write(&path, &both)?;
-    assert!(stage_hunk(&path, &hash(&original), 1).is_err());
-    assert!(stage_hunk(&path, &hash(&both), 15).is_err());
-    stage_hunk(&path, &hash(&both), 1)?;
+    assert!(stage_hunk(&path, &hash(&original), 1, false).is_err());
+    assert!(stage_hunk(&path, &hash(&both), 15, false).is_err());
+    stage_hunk(&path, &hash(&both), 1, false)?;
     assert_eq!(git(&root, &["show", ":two changes.txt"], None)?, one);
     assert_eq!(fs::read_to_string(&path)?, both);
-    stage_hunk(&path, &hash(&both), 27)?;
+    stage_hunk(&path, &hash(&both), 27, false)?;
     assert_eq!(git(&root, &["show", ":two changes.txt"], None)?, both);
+    stage_hunk(&path, &hash(&both), 27, true)?;
+    assert_eq!(git(&root, &["show", ":two changes.txt"], None)?, one);
+    assert!(stage_hunk(&path, &hash(&both), 27, true).is_err());
+    stage_hunk(&path, &hash(&both), 1, true)?;
+    assert_eq!(git(&root, &["show", ":two changes.txt"], None)?, original);
+    assert_eq!(fs::read_to_string(&path)?, both);
     Ok(())
 }
 

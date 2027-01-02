@@ -88,8 +88,13 @@ fn desktop(args: Vec<std::ffi::OsString>, smoke: bool) -> anyhow::Result<()> {
     }
     let hidden = smoke
         && (std::env::var_os("FOLIO_SOAK_SECONDS").is_some()
-            || std::env::var_os("FOLIO_AUDIT").is_some())
-        || recovery_probe();
+            || std::env::var_os("FOLIO_AUDIT").is_some()
+            || std::env::var_os("FOLIO_TAB_PROBE").is_some())
+        || recovery_probe()
+        || (std::env::args_os()
+            .nth(1)
+            .is_some_and(|v| v == "--read-probe")
+            && std::env::var_os("FOLIO_PROBE_HIDDEN").is_some());
     gpui_kit::application()
         .with_assets(filetypes::Assets)
         .run(move |cx| {

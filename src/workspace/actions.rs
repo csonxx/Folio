@@ -1,13 +1,23 @@
 use super::*;
 
 impl Workspace {
-    pub(super) fn touch(&mut self, i: usize, cx: &App) {
+    pub(super) fn touch(&mut self, i: usize, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.tabs[i].parked) {
+            let lang = language(&self.tabs[i].path);
+            self.tabs[i]
+                .editor()
+                .update(cx, |e, cx| e.set_highlighter(lang, cx));
+        }
         let path = self.tabs[i].path.clone();
         self.recent.retain(|p| *p != path);
         self.recent.insert(0, path);
         self.recent.truncate(128);
         // Only evict clean buffers. Keep both panes and pinned tabs live.
-        let mut loaded = self.tabs.iter().filter(|t| t.editor.is_some()).count();
+        let mut loaded = self
+            .tabs
+            .iter()
+            .filter(|t| t.editor.is_some() && !t.parked)
+            .count();
         if self.mode == Review || loaded <= self.prefs.live_tabs.clamp(2, 128) {
             return;
         }
@@ -20,7 +30,7 @@ impl Workspace {
                     && t.editor.is_some()
                     && !t.dirty
                     && !t.saving
-                    && !t.edited
+                    && !t.parked
                     && !(self.secondary.is_some() && self.primary.as_ref() == Some(&t.path))
                     && !t.conflict
                     && self.secondary.as_ref() != Some(&t.path)
@@ -41,7 +51,18 @@ impl Workspace {
             if loaded <= self.prefs.live_tabs.clamp(2, 128) {
                 break;
             }
-            self.tabs[n] = Tab::deferred(self.tabs[n].location(cx));
+            let t = &mut self.tabs[n];
+            if t.edited {
+                // GPUI owns undo groups. Drop only the reconstructible language cache.
+                if t.editor().read(cx).text().len() > 2 * 1024 * 1024 || language(&t.path) == "text"
+                {
+                    continue;
+                }
+                t.editor().update(cx, |e, cx| e.set_highlighter("text", cx));
+                t.parked = true;
+            } else {
+                *t = Tab::deferred(t.location(cx));
+            }
             loaded -= 1;
         }
     }
@@ -247,6 +268,7 @@ pub(super) struct Preferences {
     pub live_tabs: usize,
     pub format_on_save: bool,
     pub tools: std::collections::BTreeMap<String, Vec<String>>,
+    pub language_servers: HashMap<String, PathBuf>,
     pub formatters: HashMap<String, Vec<String>>,
 }
 impl Default for Preferences {
@@ -261,6 +283,7 @@ impl Default for Preferences {
             live_tabs: 16,
             format_on_save: false,
             tools: Default::default(),
+            language_servers: Default::default(),
             formatters: HashMap::from([
                 ("go".into(), vec!["gofmt".into()]),
                 (
@@ -446,25 +469,59 @@ impl Workspace {
         if prefix.is_empty() {
             return;
         }
-        let mut words = std::collections::BTreeSet::new();
-        for tab in self.tabs.iter().filter(|tab| {
-            tab.editor.is_some() && !tab.large && language(&tab.path) == language(&t.path)
-        }) {
-            let s = tab.editor().read(cx).value();
-            if s.len() > 2 * 1024 * 1024 {
+        let mut candidates: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.editor.is_some() && !tab.large && language(&tab.path) == language(&path)
+            })
+            .collect();
+        candidates.sort_by_key(|tab| {
+            (
+                tab.path != path,
+                tab.path.parent() != path.parent(),
+                self.recent
+                    .iter()
+                    .position(|p| *p == tab.path)
+                    .unwrap_or(usize::MAX),
+            )
+        });
+        let mut budget = 2 * 1024 * 1024;
+        let mut scores = HashMap::new();
+        for (rank, tab) in candidates.iter().enumerate() {
+            let input = tab.editor().read(cx);
+            if input.text().len() > budget {
                 continue;
             }
-            for w in s.split(|c: char| !c.is_alphanumeric() && c != '_') {
+            budget -= input.text().len();
+            let body = input.value();
+            for w in body.split(|c: char| !c.is_alphanumeric() && c != '_') {
                 if w.len() > prefix.len() && w.starts_with(prefix) && w.len() < 150 {
-                    words.insert(w.to_string());
+                    let offset = w.as_ptr() as usize - body.as_ptr() as usize;
+                    let score = (
+                        rank,
+                        rank == 0 && offset > start,
+                        if rank == 0 {
+                            start.abs_diff(offset)
+                        } else {
+                            offset
+                        },
+                    );
+                    scores
+                        .entry(w.to_string())
+                        .and_modify(|v| *v = score.min(*v))
+                        .or_insert(score);
                 }
             }
         }
+        let mut words: Vec<_> = scores.into_iter().map(|(w, v)| (v, w)).collect();
+        words.sort_unstable();
         self.cancel_query();
         self.mode = CompleteWord;
         self.sidebar = true;
         self.hits = words
             .into_iter()
+            .map(|(_, w)| w)
             .take(100)
             .map(|label| Hit {
                 label,
@@ -477,6 +534,71 @@ impl Workspace {
         self.selected = 0;
         self.focus.focus(w, cx);
         cx.notify()
+    }
+    pub(super) fn toggle_preference(
+        &mut self,
+        cmd: Msg,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let p = prefs();
+        anyhow::ensure!(!disk::draft(&p).exists(), "{}", self.t(Unsaved));
+        anyhow::ensure!(
+            !self
+                .tabs
+                .iter()
+                .any(|t| t.path == p && (t.dirty || t.saving || t.conflict)),
+            "{}",
+            self.t(Unsaved)
+        );
+        let (name, value) = match cmd {
+            Retention => (
+                "history_days",
+                serde_json::json!(match self.prefs.history_days {
+                    0 => 7,
+                    7 => 14,
+                    14 => 30,
+                    _ => 0,
+                }),
+            ),
+            WrapLines => ("wrap", (!self.prefs.wrap).into()),
+            Numbers => ("line_numbers", (!self.prefs.line_numbers).into()),
+            Guides => ("indent_guides", (!self.prefs.indent_guides).into()),
+            FormatSave => ("format_on_save", (!self.prefs.format_on_save).into()),
+            _ => return Ok(()),
+        };
+        let old = if p.exists() {
+            Some(fs::read_to_string(&p)?)
+        } else {
+            None
+        };
+        let mut data = if let Some(body) = &old {
+            serde_json::from_str::<serde_json::Value>(body)?
+        } else {
+            serde_json::to_value(&self.prefs)?
+        };
+        anyhow::ensure!(data.is_object(), "Invalid preferences");
+        data[name] = value;
+        let body = serde_json::to_string_pretty(&data)?;
+        let parsed = serde_json::from_value(data)?;
+        if let Some(old) = old {
+            disk::save(&p, &disk::hash(&old), &body)?;
+        } else {
+            disk::prepare_profile(&p, body.as_bytes())?.persist_noclobber(&p)?;
+        }
+        self.update_preferences(parsed, cx);
+        for tab in &self.tabs {
+            if let Some(e) = &tab.editor {
+                e.update(cx, |e, cx| match cmd {
+                    WrapLines => e.set_soft_wrap(self.prefs.wrap && !tab.large, w, cx),
+                    Numbers => e.set_line_number(self.prefs.line_numbers, w, cx),
+                    Guides => e.set_indent_guides(self.prefs.indent_guides, w, cx),
+                    _ => {}
+                });
+            }
+        }
+        self.check_disk(w, cx);
+        Ok(())
     }
     pub(super) fn git_stage(&mut self, action: Msg, w: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.current() else { return };
@@ -491,8 +613,8 @@ impl Workspace {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    if action == StageHunk {
-                        return disk::stage_hunk(&path, &expected, line);
+                    if matches!(action, StageHunk | UnstageHunk) {
+                        return disk::stage_hunk(&path, &expected, line, action == UnstageHunk);
                     }
                     if action == StageFile {
                         return disk::stage_checked(&path, &expected);

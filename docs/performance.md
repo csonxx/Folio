@@ -122,3 +122,41 @@ The external writer in the editing probe created, overwrote, atomically replaced
 | 1 MiB | 0.122 ms | 3.79 ms | 7.55 ms | 18.00 ms |
 
 Each fixture used 30 insertions and 10 saves. Completion includes polling until the saving flag clears and checking the clean buffer. The probe also verified the resulting file length. The sample is too small to infer a size trend. It excludes key-to-pixel time, power failure, and the background history queue finishing compression. The local Rust 1.98 build used scoped compiler feature flags for GPUI and its macros. Xcode strip and ad hoc signature verification succeeded.
+
+## Multi-project editing and search candidate
+
+Run these commands from the repository on macOS. Use a new directory for each run. The read probe requires a symbol used in the selected source file. It opens a temporary profile and does not edit your working tree. Logs are local. Check for private paths before sharing them.
+
+```sh
+app=dist/Folio.app/Contents/MacOS/Folio
+python3 scripts/desktop_trials.py "$app" target/hot --read "$ROOT" "$FILE" "$SYMBOL" --repeat 100
+python3 scripts/desktop_trials.py "$app" target/cold --read "$ROOT" "$FILE" "$SYMBOL" --cold 30 --hidden --idle 0
+python3 scripts/tab_probe.py "$app"
+python3 scripts/edit_probe.py "$app"
+python3 scripts/recovery_probe.py "$app" 1000
+python3 scripts/draft_window.py "$app" 10
+python3 scripts/desktop_trials.py "$app" target/mixed --soak 86400
+```
+
+The read probe measures the workspace model through the event loop, including result polling. Rendering and display latency need a separate test. The first call in each scope includes any required inventory work. Subsequent calls may reuse inventory or cached misses. The launcher reports P50, P95 and maximum in microseconds. The optional hidden mode avoids showing a window. Cold profiles do not clear the OS page cache.
+
+- The text oracle now checks individual positions. Three queries over 8,294 files produced 10, 101 and 793 occurrences, matching the independent literal scan. The original row counts are a different metric.
+- The Go regression sample returned the expected unique definition for 250/250 static calls. A separate generated matrix checks 108 cases each for Go, Python and Dart. Cases reuse source shapes and names. These results cannot establish production false-jump rates. The optional gopls test includes an unsaved declaration in a second file.
+- A native probe recovered 1,000/1,000 revisions after observing the written draft. In a separate test of the first edit on tiny files, immediate kill lost the last edit in 10/10 trials. All 10 trials per delay recovered it at 10, 50, 100, 200 and 500 ms. These delays are observations on one machine. Neither test simulates power loss.
+- Three passes through 200 small Go files cover cold tabs, repeated edits with synchronous saves and dirty buffers. The save probe returns to the first tab, materializes the hidden window's dispatch tree and invokes the normal Undo and Redo actions. Post-save tabs keep their undo state. This workload does not bound memory for large files.
+- A mixed soak opens and edits fixture files, checks saves and queries, and creates, modifies and removes an external file on a timer. Require the final success line and a zero process exit before counting the soak as passed.
+
+### Apple Silicon desktop observations
+
+With a fresh local profile, a 90,924-file inventory and the default ignore policy, one visible run completed F12 in 36 ms, a first global text search in 3.22 s and a first global symbol search in 1.97 s. The first text result took 50 ms. The sequence had already requested global references. These are individual observations. The independent Go sample measured 15.8 ms P95 in the resolver, excluding the desktop.
+
+The same run alternated files, symbols and text for 100 additional cycles. The table includes the first repeat of each operation from the initial sequence. All 101 repeats returned the same counts as the first operation, with no truncation or reported scan errors. Stable counts alone cannot prove correctness.
+
+| Operation | Hits | P50 ms | P95 ms | Max ms |
+| --- | ---: | ---: | ---: | ---: |
+| File lookup | 2 | 24.4 | 38.0 | 69.3 |
+| Symbol lookup | 3 | 40.6 | 46.2 | 48.4 |
+| First text hit | 47 total | 82.5 | 95.9 | 100.2 |
+| Complete text search | 47 | 127.1 | 157.8 | 178.6 |
+
+RSS peaked at 168.0 MiB and ended at 124.8 MiB after 30 seconds in Explorer. The saved-tab run with Undo and Redo peaked at 119.3 MiB. File and symbol latency, first text hit, first full scan and idle memory still need improvement. The profile-miss cache helps repeated or extended literal queries. New terms can require a full scan.
