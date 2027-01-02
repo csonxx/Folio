@@ -759,6 +759,37 @@ pub(super) fn edit_test(w: &mut Window, cx: &mut Context<Workspace>) {
             })
             .unwrap();
         }
+        let repeated = root.join("occurrences.txt");
+        fs::write(&repeated, "🦀 中文 Abc abc ABC\r\nnext\r\n").unwrap();
+        wait_for!("repeated fixture", |s, _| s
+            .rows
+            .iter()
+            .any(|r| r.path == repeated));
+        this.update_in(cx, |s, w, cx| {
+            s.open(Hit::file(repeated.clone()), false, w, cx);
+            s.action(Search, w, cx);
+            s.query
+                .update(cx, |e, cx| e.set_value("scope:open abc", w, cx));
+            s.filter(w, cx);
+        })
+        .unwrap();
+        wait_for!("occurrences", |s, _| !s.busy
+            && s.hits.iter().filter(|h| h.path == repeated).count() == 3);
+        this.update_in(cx, |s, w, cx| {
+            let idx = s.hits.iter().position(|h| h.path == repeated).unwrap() + 1;
+            let hit = &s.hits[idx];
+            assert_eq!(&hit.label[hit.matched.unwrap().visible(&hit.label)], "abc");
+            s.choose(idx, w, cx);
+            let e = s.current().unwrap().editor().read(cx);
+            assert_eq!(e.selected_range().start, "🦀 中文 Abc ".len());
+            assert_eq!(e.text().slice(e.selected_range()).to_string(), "abc");
+            s.action(NextMatch, w, cx);
+            let e = s.current().unwrap().editor().read(cx);
+            assert_eq!(e.text().slice(e.selected_range()).to_string(), "ABC");
+            s.action(Explorer, w, cx);
+        })
+        .unwrap();
+        println!("per-occurrence highlight and F3 OK");
         // Measure edits through the real editor and save command, excluding display latency.
         for size in [4096, 262144, 1048576] {
             let path = root.join("edit.txt");
@@ -847,6 +878,9 @@ pub(super) fn read_probe(w: &mut Window, cx: &mut Context<Workspace>) {
             (Files,true,format!("{}/{}",tail[1],tail[0])),(Search,false,query.clone()),(Search,true,query.clone()),(Search,true,query.clone()),
             (Symbols,false,query.clone()),(Symbols,true,query.clone()),(Symbols,true,query.clone()),(Files,true,format!("{}/{}",tail[1],tail[0]))
         ];
+        if std::env::var_os("FOLIO_SYMBOLS_FIRST").is_some(){
+            cases[4..10].rotate_left(3);
+        }
         for _ in 0..repeats {
             cases.extend([(Files,true,format!("{}/{}",tail[1],tail[0])),(Symbols,true,query.clone()),(Search,true,query.clone())]);
         }
@@ -869,7 +903,12 @@ pub(super) fn read_probe(w: &mut Window, cx: &mut Context<Workspace>) {
                 )).unwrap();
                 if count>0 && first.is_none(){first=Some(started.elapsed())}
                 if !busy && !more {
-                    this.update(cx,|s,_|{println!("sample {}",serde_json::json!({"mode":format!("{mode:?}"),"all":all,"count":count,"first_us":first.map(|d|d.as_micros()),"total_us":started.elapsed().as_micros(),"limited":count>=s.limit,"included":found,"changed":s.results_changed}));}).unwrap();
+                    this.update(cx,|s,_|{
+                      let elapsed=started.elapsed().as_micros();
+                      let mut rows=s.hits.iter().map(|h|(&h.path,h.line,h.col,h.matched.map(|span|span.len))).collect::<Vec<_>>();
+                      rows.sort_unstable();
+                      let positions=blake3::hash(&serde_json::to_vec(&rows).unwrap()).to_hex().to_string();
+                      println!("sample {}",serde_json::json!({"positions":positions,"mode":format!("{mode:?}"),"all":all,"count":count,"first_us":first.map(|d|d.as_micros()),"total_us":elapsed,"limited":count>=s.limit,"included":found,"changed":s.results_changed}));}).unwrap();
                     println!("end {mode:?} all={all} hits={count} includes_source={found} first={first:?} total={:?}",started.elapsed());
                     break
                 }

@@ -1140,6 +1140,17 @@ impl Workspace {
                         if matches!(s.mode, Search | Symbols | Refs) {
                             s.results_changed = true;
                         }
+                        // A first short edit is easy to lose when the process exits before
+                        // the executor runs. Publish one small local draft inline. Continue
+                        // to coalesce subsequent snapshots and never block on a large buffer.
+                        if first_change
+                            && text.len() <= 16 * 1024
+                            && !editor.read(cx).is_composing()
+                            && t.backup(cx).is_ok()
+                        {
+                            cx.notify();
+                            return;
+                        }
                         let p = t.path.clone();
                         let interval = if t.editor().read(cx).text().len() <= 256 * 1024 {
                             if first_change { 0 } else { 65 }
@@ -1272,6 +1283,15 @@ impl Workspace {
                         .count()
                 };
                 e.set_cursor_position(Position::new(line as u32, count as u32), w, cx);
+                if line == h.line
+                    && let Some(span) = h.matched
+                    && span.len > 0
+                    && let Some(clip) = h.label.get(span.visible(&h.label))
+                    && row.get(h.col..h.col + span.len).is_some_and(|s| s == clip)
+                {
+                    let start = e.text().line_start_offset(line) + h.col;
+                    e.set_selected_range(start..start + span.len, cx);
+                }
             })
         }
     }

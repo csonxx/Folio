@@ -91,6 +91,34 @@ pub struct Hit {
     pub col: usize,
     pub label: String,
     pub detail: String,
+    #[serde(skip)]
+    pub matched: Option<TextSpan>,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct TextSpan {
+    pub start: usize,
+    pub len: usize,
+}
+impl TextSpan {
+    pub fn visible(self, label: &str) -> std::ops::Range<usize> {
+        self.start..(self.start + self.len).min(label.len())
+    }
+}
+fn text_hit(path: &Path, line: usize, offset: usize, body: &str, m: regex::Match<'_>) -> Hit {
+    let start = body.ceil_char_boundary(m.start().saturating_sub(55));
+    let before = body[start..m.start()].trim_start();
+    let label = body[m.start() - before.len()..].chars().take(150).collect();
+    Hit {
+        path: path.into(),
+        line,
+        col: offset + m.start(),
+        label,
+        matched: Some(TextSpan {
+            start: before.len(),
+            len: m.len(),
+        }),
+        ..Default::default()
+    }
 }
 impl Hit {
     pub fn file(path: PathBuf) -> Self {
@@ -296,6 +324,7 @@ pub fn declarations(lang: &str, path: &Path, s: &str) -> Vec<(Hit, bool)> {
                 );
                 out.push((
                     Hit {
+                        matched: None,
                         path: path.into(),
                         line: pos.row,
                         col: pos.column,
@@ -568,7 +597,7 @@ impl Index {
         cancel: &AtomicBool,
         progress: impl FnMut(usize, usize),
     ) -> Result<usize> {
-        self.reconcile_query(paths, scope, cancel, None, progress)
+        self.reconcile_query(paths, scope, cancel, None, None, progress)
     }
 
     // For a cold interactive symbol query, parse only files containing the
@@ -579,6 +608,7 @@ impl Index {
         scope: Option<&Path>,
         cancel: &AtomicBool,
         prefix: Option<&str>,
+        misses: Option<&MissCache>,
         mut progress: impl FnMut(usize, usize),
     ) -> Result<usize> {
         let filter = prefix
@@ -615,6 +645,17 @@ impl Index {
         let mut lookup = self
             .conn
             .prepare("SELECT id,mtime,size FROM files WHERE path=?")?;
+        let cache = misses.filter(|_| {
+            cfg!(unix)
+                && paths.len() <= 140_000
+                && prefix.is_some_and(|q| !q.is_empty() && q.len() <= 1024)
+        });
+        let excluded = prefix.and_then(|term| cache?.lookup(term, false));
+        let mut negatives = std::sync::Mutex::new(Vec::new());
+        let expand_misses = excluded
+            .as_ref()
+            .is_some_and(|set| set.stamps.len() < paths.len());
+        let mut skipped = 0;
         let mut jobs = Vec::new();
         for p in paths {
             if cancel.load(Relaxed) {
@@ -633,6 +674,25 @@ impl Index {
                 continue;
             }
             let rel = db_path(rel);
+            if let Some(miss) = excluded
+                .as_ref()
+                .and_then(|set| set.get(p, (mtime, size)))
+                .filter(|m| m.text)
+            {
+                // A miss for one prefix does not invalidate other declarations.
+                // Leave stale rows in old for removal at the end of the scan.
+                if old
+                    .get(rel.as_ref())
+                    .is_some_and(|&(_, t, l)| (t, l) == (mtime, size))
+                {
+                    old.remove(rel.as_ref());
+                }
+                skipped += 1;
+                if expand_misses {
+                    negatives.get_mut().unwrap().push(miss);
+                }
+                continue;
+            }
             let prev = if scope.is_some() {
                 old.remove(rel.as_ref())
             } else {
@@ -645,6 +705,9 @@ impl Index {
                 continue;
             }
             jobs.push((p, rel, mtime, size, prev.map(|v| v.0)));
+        }
+        if std::env::var_os("FOLIO_METRICS").is_some() {
+            eprintln!("folio.plan pending={} reused_misses={skipped}", jobs.len());
         }
         drop(lookup);
         let mut removed = old.into_values().map(|r| r.0).collect::<Vec<_>>();
@@ -660,6 +723,8 @@ impl Index {
         let queue = std::sync::Mutex::new(jobs);
         let workers = if total > 512 && filter.is_none() {
             1
+        } else if cfg!(target_os = "macos") && filter.is_some() && total > 16000 {
+            std::thread::available_parallelism().map_or(4, |n| (n.get() * 2).min(16))
         } else {
             std::thread::available_parallelism()
                 .map_or(3, |n| n.get().saturating_sub(2).clamp(2, 6))
@@ -670,7 +735,9 @@ impl Index {
                 let queue = &queue;
                 let tx = send.clone();
                 let filter = filter.clone();
+                let negatives = &negatives;
                 scope.spawn(move || {
+                    let mut local = vec![];
                     loop {
                         let Some((path, rel, t, size, id)) = queue.lock().unwrap().next() else {
                             break;
@@ -680,7 +747,18 @@ impl Index {
                         }
                         let data = fs::read_to_string(path)
                             .ok()
-                            .filter(|s| filter.as_ref().is_none_or(|r| r.is_match(s)))
+                            .filter(|s| {
+                                if filter.as_ref().is_none_or(|r| r.is_match(s)) {
+                                    return true;
+                                }
+                                if cache.is_some() && s.len() as i64 == size {
+                                    local.push(Miss {
+                                        tag: file_tag(path, (t, size)),
+                                        text: true,
+                                    });
+                                }
+                                false
+                            })
                             .map(|s| {
                                 if bundled(path, &s) {
                                     (vec![], String::new())
@@ -692,6 +770,7 @@ impl Index {
                             break;
                         }
                     }
+                    negatives.lock().unwrap().append(&mut local);
                 });
             }
             drop(send);
@@ -750,6 +829,18 @@ impl Index {
             }
             Ok(())
         })?;
+        if let (Some(cache), Some(term)) = (cache, prefix)
+            && !cancel.load(Relaxed)
+        {
+            let stamps = negatives.into_inner().unwrap();
+            // Keep a broader text inventory when a narrow symbol pass reuses it.
+            if excluded
+                .as_ref()
+                .is_none_or(|set| stamps.len() > set.stamps.len())
+            {
+                cache.record(term, false, stamps);
+            }
+        }
         Ok(total)
     }
     // Postings are only authoritative for the exact file version in the index.
@@ -855,6 +946,7 @@ impl Index {
             .prepare_cached(&sql)?
             .query_map(params![arg, prefix, functions, owner], |r| {
                 Ok(Hit {
+                    matched: None,
                     path: self.root.join(r.get::<_, String>(0)?),
                     label: r.get(1)?,
                     line: r.get(2)?,
@@ -1034,14 +1126,19 @@ pub fn resolve_definition(
     Ok(hits)
 }
 // A miss for a literal is also a miss for any longer literal containing it.
-// Never reuse a positive result. Every negative is tied to the exact path order
+// Never reuse a positive result. Every negative is keyed by the path
 // and revalidated against the live file identity, ctime, mtime and size.
 #[derive(Clone, Default)]
 pub struct MissCache(std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<Misses>>>>);
 struct Misses {
     term: String,
     sensitive: bool,
-    stamps: Vec<std::sync::OnceLock<(u64, i64, i64)>>,
+    stamps: Vec<Miss>,
+}
+#[derive(Clone, Copy)]
+struct Miss {
+    tag: (u64, i64, i64),
+    text: bool,
 }
 fn file_tag(path: &Path, stamp: (i64, i64)) -> (u64, i64, i64) {
     use std::hash::{DefaultHasher, Hash, Hasher};
@@ -1049,31 +1146,41 @@ fn file_tag(path: &Path, stamp: (i64, i64)) -> (u64, i64, i64) {
     path.hash(&mut h);
     (h.finish(), stamp.0, stamp.1)
 }
+impl Misses {
+    fn get(&self, path: &Path, version: (i64, i64)) -> Option<Miss> {
+        let tag = file_tag(path, version);
+        let i = self.stamps.binary_search_by_key(&tag, |m| m.tag).ok()?;
+        Some(self.stamps[i])
+    }
+}
 impl MissCache {
-    fn prepare(
-        &self,
-        paths: &[&Path],
-        term: &str,
-        sensitive: bool,
-    ) -> (Option<std::sync::Arc<Misses>>, Misses) {
-        let old = self
-            .0
+    // Never let a sensitive miss suppress a case-insensitive result. Reuse
+    // across scopes is safe because the path and the version must both match.
+    fn lookup(&self, term: &str, sensitive: bool) -> Option<std::sync::Arc<Misses>> {
+        self.0
             .lock()
-            .unwrap()
+            .ok()?
             .iter()
             .rev()
-            .find(|m| {
-                m.stamps.len() == paths.len() && sensitive == m.sensitive && term.contains(&m.term)
-            })
-            .cloned();
-        (
-            old,
-            Misses {
-                term: term.into(),
-                sensitive,
-                stamps: (0..paths.len()).map(|_| Default::default()).collect(),
-            },
-        )
+            .filter(|m| (!m.sensitive || sensitive) && term.contains(&m.term))
+            .max_by_key(|m| m.stamps.len())
+            .cloned()
+    }
+    fn record(&self, term: &str, sensitive: bool, mut stamps: Vec<Miss>) {
+        if stamps.is_empty() {
+            return;
+        }
+        stamps.sort_unstable_by_key(|m| m.tag);
+        let mut list = self.0.lock().unwrap();
+        list.retain(|prev| prev.term != term || prev.sensitive != sensitive);
+        if list.len() >= 3 {
+            list.remove(0);
+        }
+        list.push(std::sync::Arc::new(Misses {
+            term: term.into(),
+            sensitive,
+            stamps,
+        }));
     }
 }
 #[derive(Default, Clone, Copy)]
@@ -1173,23 +1280,44 @@ impl SearchOptions {
                 && query.len() <= 1024
                 && paths.len() <= 140_000
         });
-        let passes = cache.map(|c| c.prepare(&paths, query, self.sensitive));
+        let prior = cache.and_then(|c| c.lookup(query, self.sensitive));
+        let negatives = std::sync::Mutex::new(Vec::new());
         let errors = AtomicUsize::new(0);
         let skipped = AtomicUsize::new(0);
         let next = AtomicUsize::new(0);
         let count = AtomicUsize::new(0);
+        // Bound simultaneous large buffers even with a wide small-file I/O pool.
+        let large_slots = [
+            std::sync::Mutex::new(Vec::new()),
+            std::sync::Mutex::new(Vec::new()),
+        ];
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
         std::thread::scope(|scope| {
             let threads = std::thread::available_parallelism()
                 .map_or(4, |v| v.get().saturating_sub(2).clamp(2, 8));
+            // Small-file scans wait on open/read. Keep CPU-bound reference
+            // parsing and metadata-only repeat scans on the smaller pool.
+            let threads = if cfg!(target_os = "macos")
+                && paths.len() >= 16000
+                && !refs
+                && prior
+                    .as_ref()
+                    .is_none_or(|m| m.stamps.len() < paths.len() / 2)
+            {
+                (threads * 3).min(24)
+            } else {
+                threads
+            };
             for _ in 0..threads.min(paths.len()) {
-                let (passes, errors, skipped) = (&passes, &errors, &skipped);
+                let large_slots = &large_slots;
+                let (prior, errors, skipped, negatives) = (&prior, &errors, &skipped, &negatives);
                 let tx = tx.clone();
                 let (next, count, paths) = (&next, &count, &paths);
                 let re = re.clone();
                 scope.spawn(move || {
                     use std::io::Read;
-                    let mut bytes = Vec::new();
+                    let mut local = vec![];
+                    let mut small = Vec::with_capacity(128 * 1024 + 1);
                     while !cancel.load(Relaxed) && count.load(Relaxed) < limit {
                         let i = next.fetch_add(1, Relaxed);
                         let Some(&path) = paths.get(i) else {
@@ -1198,11 +1326,10 @@ impl SearchOptions {
                         let mut out = if let Some(s) = buffers.get(path) {
                             match_file(path, s, &re, query, refs, limit)
                         } else {
-                            if let Some((Some(old), current)) = passes
-                                && let Some(previous) = old.stamps[i].get()
-                                && stamp(path).map(|s| file_tag(path, s)) == Some(*previous)
+                            if let Some(old) = prior
+                                && let Some(previous) = stamp(path).and_then(|s| old.get(path, s))
                             {
-                                let _ = current.stamps[i].set(*previous);
+                                local.push(previous);
                                 skipped.fetch_add(1, Relaxed);
                                 continue;
                             }
@@ -1217,6 +1344,11 @@ impl SearchOptions {
                             if !meta.is_file() {
                                 continue;
                             }
+                            let mut slot = (meta.len() > 128 * 1024)
+                                .then(|| large_slots[i % 2].lock().unwrap());
+                            if cancel.load(Relaxed) {
+                                break;
+                            }
                             if meta.len() > 8 * 1024 * 1024 {
                                 if refs {
                                     continue;
@@ -1227,24 +1359,30 @@ impl SearchOptions {
                                     continue;
                                 };
                                 if found.is_empty()
-                                    && let Some((_, current)) = passes
+                                    && cache.is_some()
                                     && let Some(s) = metadata_stamp(&meta)
                                 {
-                                    let _ = current.stamps[i].set(file_tag(path, s));
+                                    local.push(Miss {
+                                        tag: file_tag(path, s),
+                                        text: false,
+                                    });
                                 }
                                 found
                             } else {
+                                let bytes = slot.as_deref_mut().unwrap_or(&mut small);
                                 bytes.clear();
-                                bytes.reserve((meta.len() as usize).min(128 * 1024) + 1);
-                                let miss = || {
-                                    if let Some((_, current)) = passes
+                                let mut miss = || {
+                                    if cache.is_some()
                                         && let Some(s) = metadata_stamp(&meta)
                                     {
-                                        let _ = current.stamps[i].set(file_tag(path, s));
+                                        local.push(Miss {
+                                            tag: file_tag(path, s),
+                                            text: false,
+                                        });
                                     }
                                 };
                                 if meta.len() > 128 * 1024 {
-                                    if (&mut file).take(8192).read_to_end(&mut bytes).is_err() {
+                                    if (&mut file).take(8192).read_to_end(bytes).is_err() {
                                         errors.fetch_add(1, Relaxed);
                                         continue;
                                     }
@@ -1253,11 +1391,12 @@ impl SearchOptions {
                                         continue;
                                     }
                                 }
-                                if file
-                                    .take(8 * 1024 * 1024 + 1)
-                                    .read_to_end(&mut bytes)
-                                    .is_err()
-                                {
+                                // Reserve from the observed size so read_to_end does not
+                                // double the allocation at EOF.
+                                bytes.reserve_exact(
+                                    (meta.len() as usize + 1).saturating_sub(bytes.len()),
+                                );
+                                if file.take(8 * 1024 * 1024 + 1).read_to_end(bytes).is_err() {
                                     errors.fetch_add(1, Relaxed);
                                     continue;
                                 }
@@ -1265,17 +1404,21 @@ impl SearchOptions {
                                     miss();
                                     continue;
                                 }
-                                let Ok(s) = std::str::from_utf8(&bytes) else {
+                                let Ok(s) = std::str::from_utf8(bytes) else {
                                     miss();
                                     continue;
                                 };
                                 if (!self.regex && !query.starts_with("re:") && !re.is_match(s))
                                     || (refs && bundled(path, s))
                                 {
-                                    if let Some((_, current)) = passes
+                                    if cache.is_some()
+                                        && bytes.len() as u64 == meta.len()
                                         && let Some(s) = metadata_stamp(&meta)
                                     {
-                                        let _ = current.stamps[i].set(file_tag(path, s));
+                                        local.push(Miss {
+                                            tag: file_tag(path, s),
+                                            text: true,
+                                        });
                                     }
                                     continue;
                                 }
@@ -1293,6 +1436,7 @@ impl SearchOptions {
                             }
                         }
                     }
+                    negatives.lock().unwrap().append(&mut local);
                 });
             }
             drop(tx);
@@ -1309,6 +1453,7 @@ impl SearchOptions {
                 emit(chunk)
             }
         });
+        drop(large_slots);
         if std::env::var_os("FOLIO_METRICS").is_some() {
             eprintln!(
                 "folio.search files={} skipped={} errors={}",
@@ -1317,17 +1462,19 @@ impl SearchOptions {
                 errors.load(Relaxed)
             );
         }
-        if let (Some(cache), Some((_, new))) = (cache, passes)
+        if let Some(cache) = cache
             && !cancel.load(Relaxed)
             && count.load(Relaxed) < limit
             && errors.load(Relaxed) == 0
         {
-            let mut list = cache.0.lock().unwrap();
-            list.retain(|prev| prev.term != new.term || prev.sensitive != new.sensitive);
-            if list.len() >= 3 {
-                list.remove(0);
+            // A small project search should not evict the workspace inventory
+            // for the same literal. Stale entries are rechecked on every read.
+            if prior
+                .as_ref()
+                .is_none_or(|set| set.term != query || set.stamps.len() <= paths.len())
+            {
+                cache.record(query, self.sensitive, negatives.into_inner().unwrap());
             }
-            list.push(std::sync::Arc::new(new));
         }
         if paths.len() > 1000 {
             release_pages();
@@ -1365,14 +1512,7 @@ fn large_matches(
                 if re.is_match(text) || re.as_str().contains('\\') {
                     for (n, body) in text.lines().enumerate() {
                         for m in re.find_iter(body) {
-                            let begin = body.ceil_char_boundary(m.start().saturating_sub(55));
-                            out.push(Hit {
-                                path: path.to_owned(),
-                                line: line + n,
-                                col: m.start(),
-                                label: body[begin..].trim().chars().take(150).collect(),
-                                detail: String::new(),
-                            });
+                            out.push(text_hit(path, line + n, 0, body, m));
                             if out.len() >= limit {
                                 return Ok(out);
                             }
@@ -1414,14 +1554,7 @@ fn large_matches(
                 continue;
             }
             next = offset + m.end().max(m.start() + 1);
-            let start = body.ceil_char_boundary(m.start().saturating_sub(55));
-            out.push(Hit {
-                path: path.into(),
-                line,
-                col: offset + m.start(),
-                label: body[start..].trim().chars().take(150).collect(),
-                detail: String::new(),
-            });
+            out.push(text_hit(path, line, offset, body, m));
             if out.len() >= limit {
                 return Ok(out);
             }
@@ -1472,6 +1605,7 @@ fn match_file(
                 }
                 let pos = n.start_position();
                 out.push(Hit {
+                    matched: None,
                     path: path.to_owned(),
                     line: pos.row,
                     col: pos.column,
@@ -1490,14 +1624,7 @@ fn match_file(
     } else {
         for (line, body) in s.lines().enumerate() {
             for m in re.find_iter(body) {
-                let start = body.ceil_char_boundary(m.start().saturating_sub(55));
-                out.push(Hit {
-                    path: path.to_owned(),
-                    line,
-                    col: m.start(),
-                    label: body[start..].trim().chars().take(150).collect(),
-                    detail: String::new(),
-                });
+                out.push(text_hit(path, line, 0, body, m));
                 if out.len() >= limit {
                     return out;
                 }
@@ -1557,6 +1684,7 @@ pub fn related(path: &Path, s: &str, at: usize, imports: bool) -> Vec<Hit> {
             .unwrap_or(n);
         let p = id.start_position();
         hits.push(Hit {
+            matched: None,
             path: path.into(),
             label: text(id, s).chars().take(140).collect(),
             line: p.row,
@@ -1979,10 +2107,10 @@ fn partial_prefix_never_marks_other_files_current() -> Result<()> {
     let mut index = Index::open(root)?;
     let paths = files(root);
     let flag = AtomicBool::new(false);
-    index.reconcile_query(&paths, Some(root), &flag, Some("one"), |_, _| {})?;
+    index.reconcile_query(&paths, Some(root), &flag, Some("one"), None, |_, _| {})?;
     assert!(index.current(&a) && !index.current(&b));
     fs::write(&a, "package p\nfunc Third(){}")?;
-    index.reconcile_query(&paths, Some(root), &flag, Some("Two"), |_, _| {})?;
+    index.reconcile_query(&paths, Some(root), &flag, Some("Two"), None, |_, _| {})?;
     assert!(index.find("One", true)?.is_empty());
     assert_eq!(index.find("Two", true)?.len(), 1);
     index.sync(&paths)?;
@@ -2214,5 +2342,99 @@ fn repeated_search_revalidates_files_and_overlays() -> Result<()> {
     fs::write(&p, "aba")?;
     assert_eq!(run("aba", &HashMap::new())?, 2);
     assert_eq!(run("a", &HashMap::new())?, 4);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cross_query_misses_are_scoped_to_a_revision() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let p = root.join("first.go");
+    let q = root.join("second.go");
+    fs::write(&p, "package s\nfunc Parse(){}")?;
+    fs::write(&q, "package s\nfunc Other(){}")?;
+    let mut idx = Index::open(root)?;
+    let cancel = AtomicBool::new(false);
+    let cache = MissCache::default();
+    let paths = vec![p.clone(), q.clone()];
+    idx.reconcile_query(
+        &paths,
+        Some(root),
+        &cancel,
+        Some("Parse"),
+        Some(&cache),
+        |_, _| {},
+    )?;
+    assert!(
+        cache
+            .lookup("Parser", false)
+            .unwrap()
+            .get(&q, stamp(&q).unwrap())
+            .unwrap()
+            .text
+    );
+    let run = |term: &str, sensitive: bool| -> Result<Vec<Hit>> {
+        let mut hits = vec![];
+        SearchOptions {
+            sensitive,
+            ..Default::default()
+        }
+        .search_cached(
+            vec![&q, &p],
+            term,
+            false,
+            &cancel,
+            &HashMap::new(),
+            500,
+            Some(&cache),
+            |v| hits.extend(v),
+        )?;
+        Ok(hits)
+    };
+    assert_eq!(run("Parse", false)?.len(), 1);
+    idx.reconcile(&paths, Some(root), &cancel, |_, _| {})?;
+    idx.reconcile_query(
+        &paths,
+        Some(root),
+        &cancel,
+        Some("Parse"),
+        Some(&cache),
+        |_, _| {},
+    )?;
+    assert_eq!(
+        idx.find("Other", true)?.len(),
+        1,
+        "keep valid declarations for other prefixes"
+    );
+    fs::write(&q, "package s\nfunc Parse(){}")?;
+    assert_eq!(run("Parse", false)?.len(), 2);
+    fs::write(&p, "package s\nfunc Other(){}")?;
+    assert_eq!(run("Parse", false)?.len(), 1);
+    idx.reconcile_query(
+        &paths,
+        Some(root),
+        &cancel,
+        Some("Parse"),
+        Some(&cache),
+        |_, _| {},
+    )?;
+    let found = idx.find("Parse", true)?;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, q);
+    assert_eq!(run("missing", false)?.len(), 0);
+    SearchOptions::default().search_cached(
+        vec![&p],
+        "missing",
+        false,
+        &cancel,
+        &HashMap::new(),
+        500,
+        Some(&cache),
+        |_| {},
+    )?;
+    assert_eq!(cache.lookup("missing", false).unwrap().stamps.len(), 2);
+    assert_eq!(run("PARSE", true)?.len(), 0);
+    assert_eq!(run("PARSE", false)?.len(), 1);
     Ok(())
 }

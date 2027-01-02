@@ -13,8 +13,10 @@ import time
 def run(cmd, env, seconds, interval, prefix):
     rss = []
     start = time.monotonic()
-    with prefix.with_suffix(".log").open("x") as log, prefix.with_suffix(".tsv").open("x") as out:
-        p = subprocess.Popen(cmd, env=env, stdout=log, stderr=log)
+    # Keep structured samples separate from concurrent worker diagnostics.
+    with prefix.with_suffix(".log").open("x") as log, prefix.with_suffix(".tsv").open("x") as out, \
+            prefix.with_suffix(".metrics").open("x") as metrics:
+        p = subprocess.Popen(cmd, env=env, stdout=log, stderr=metrics)
         try:
             while p.poll() is None:
                 elapsed = time.monotonic() - start
@@ -33,6 +35,7 @@ def run(cmd, env, seconds, interval, prefix):
                 p.kill()
                 p.wait()
     text = prefix.with_suffix(".log").read_text(errors="replace")
+    text += "\n" + prefix.with_suffix(".metrics").read_text(errors="replace")
     return text, {"peak_mib": round(max(rss)/1024, 2), "end_mib": round(rss[-1]/1024, 2)}
 
 
@@ -44,6 +47,7 @@ def main():
     parser.add_argument("--read", nargs=3, metavar=("ROOT", "FILE", "SYMBOL"))
     parser.add_argument("--cold", type=int, default=1)
     parser.add_argument("--repeat", type=int, default=0)
+    parser.add_argument("--symbols-first", action="store_true", help="run symbol queries before text queries")
     parser.add_argument("--hidden", action="store_true", help="model timings only, without focus or window presentation")
     parser.add_argument("--idle", type=int, default=30)
     args = parser.parse_args()
@@ -53,6 +57,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     groups = defaultdict(list)
     stats = []
+    positions = {}
     for index in range(1 if args.soak else args.cold):
         prefix = args.output / f"run-{index:03d}"
         with tempfile.TemporaryDirectory() as home:
@@ -63,6 +68,8 @@ def main():
                 log, mem = run([binary, "--smoke"], env, args.soak+120, min(10, args.soak/10), prefix)
                 assert "Folio soak OK" in log, prefix
             else:
+                if args.symbols_first:
+                    env["FOLIO_SYMBOLS_FIRST"]="1"
                 if args.hidden:
                     env["FOLIO_PROBE_HIDDEN"]="1"
                 env.update(FOLIO_METRICS="1", FOLIO_PROBE_IDLE=str(args.idle),
@@ -78,6 +85,8 @@ def main():
                         raise RuntimeError(f"incomplete sample {key}, see {prefix}.log")
                     if key in counts and counts[key] != row["count"]:
                         raise RuntimeError(f"inconsistent hit count {key}")
+                    if row.get("positions") and positions.setdefault(key, row["positions"]) != row["positions"]:
+                        raise RuntimeError(f"result locations changed for {key}")
                     phase = "-repeat" if key in counts else "-first"
                     counts[key] = row["count"]
                     for field in ["first_us", "total_us"]:
@@ -86,6 +95,8 @@ def main():
                 mem["counts"] = counts
                 mem["scan_errors"] = sum(int(s.split("errors=")[1]) for s in log.splitlines()
                                          if s.startswith("folio.search ") and "errors=" in s)
+                if mem["scan_errors"]:
+                    raise RuntimeError(f"unreadable files in {prefix}.log")
         stats.append(mem)
         print(json.dumps(mem), flush=True)
         summary = {}
@@ -93,7 +104,7 @@ def main():
             data.sort()
             n = len(data)
             summary[key] = dict(n=n, p50=data[math.ceil(n*.5)-1], p95=data[math.ceil(n*.95)-1], max=data[-1])
-        (args.output/"summary.json").write_text(json.dumps({"trials": stats, "times": summary}, indent=2))
+        (args.output/"summary.json").write_text(json.dumps({"trials": stats, "times": summary, "positions": positions}, indent=2))
 
 
 if __name__ == "__main__":

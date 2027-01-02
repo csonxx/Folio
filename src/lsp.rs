@@ -217,6 +217,7 @@ pub fn request(
             utf16 += c.len_utf16();
         }
         hits.push(Hit {
+            matched: None,
             path: p,
             line,
             col,

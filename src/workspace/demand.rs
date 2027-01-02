@@ -261,6 +261,7 @@ impl Workspace {
             d.indexing = true;
             d.prefix = targeted.then(|| needle.to_string());
             let prefix = d.prefix.clone();
+            let misses = self.misses.clone();
             let paths = d.paths.clone();
             let cancel = d.cancel.clone();
             let (sender, updates) = async_channel::unbounded();
@@ -282,6 +283,7 @@ impl Workspace {
                             Some(dir),
                             &flag,
                             prefix.as_deref(),
+                            Some(&misses),
                             |done, total| {
                                 let _ = sender.try_send((done, total));
                             },

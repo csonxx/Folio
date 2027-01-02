@@ -21,14 +21,26 @@ fn picker(m: Msg) -> bool {
             | Actions
     )
 }
-fn result_text(label: String, query: &str, mode: Msg, light: bool) -> StyledText {
+fn result_text(label: String, query: &str, mode: Msg, light: bool, hit: &Hit) -> StyledText {
     let color = if light { 0xb24212 } else { 0xffad75 };
     let mut highlights = vec![];
-    let query = if mode == Search {
-        commands::TextQuery::parse(query).term
-    } else {
-        query
-    };
+    if mode == Search
+        && let Some(span) = hit.matched
+    {
+        let range = span.visible(&hit.label);
+        let prefix = label.len() - hit.label.len();
+        if !range.is_empty() {
+            highlights.push((
+                (prefix + range.start)..(prefix + range.end),
+                HighlightStyle {
+                    color: Some(rgb(color).into()),
+                    font_weight: Some(FontWeight::BOLD),
+                    ..Default::default()
+                },
+            ));
+        }
+        return StyledText::new(label).with_highlights(highlights);
+    }
     let needle = query
         .split(':')
         .next()
@@ -769,6 +781,7 @@ impl Workspace {
                                                         &s.query.read(cx).value(),
                                                         mode,
                                                         s.light,
+                                                        h,
                                                     )))
                                                     .child(
                                                         div()

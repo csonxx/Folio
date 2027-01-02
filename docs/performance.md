@@ -131,18 +131,22 @@ Run these commands from the repository on macOS. Use a new directory for each ru
 app=dist/Folio.app/Contents/MacOS/Folio
 python3 scripts/desktop_trials.py "$app" target/hot --read "$ROOT" "$FILE" "$SYMBOL" --repeat 100
 python3 scripts/desktop_trials.py "$app" target/cold --read "$ROOT" "$FILE" "$SYMBOL" --cold 30 --hidden --idle 0
-python3 scripts/tab_probe.py "$app"
+python3 scripts/desktop_trials.py "$app" target/reverse --read "$ROOT" "$FILE" "$SYMBOL" --symbols-first --cold 3 --hidden --idle 0
+python3 scripts/tab_probe.py "$app" save
 python3 scripts/edit_probe.py "$app"
 python3 scripts/recovery_probe.py "$app" 1000
-python3 scripts/draft_window.py "$app" 10
+python3 scripts/draft_window.py "$app" 15
+python3 scripts/draft_window.py "$app" 10 --restored
 python3 scripts/desktop_trials.py "$app" target/mixed --soak 86400
 ```
+
+The read probe checks counts and digests of sorted hit locations across repeats. It rejects scan errors, truncation and invalidated results. It saves stdout and worker diagnostics separately to prevent interleaved samples. Use the reverse sequence to measure the first symbol request before a text scan can help it. Both orders still start with definition and reference requests.
 
 The read probe measures the workspace model through the event loop, including result polling. Rendering and display latency need a separate test. The first call in each scope includes any required inventory work. Subsequent calls may reuse inventory or cached misses. The launcher reports P50, P95 and maximum in microseconds. The optional hidden mode avoids showing a window. Cold profiles do not clear the OS page cache.
 
 - The text oracle now checks individual positions. Three queries over 8,294 files produced 10, 101 and 793 occurrences, matching the independent literal scan. The original row counts are a different metric.
 - The Go regression sample returned the expected unique definition for 250/250 static calls. A separate generated matrix checks 108 cases each for Go, Python and Dart. Cases reuse source shapes and names. These results cannot establish production false-jump rates. The optional gopls test includes an unsaved declaration in a second file.
-- A native probe recovered 1,000/1,000 revisions after observing the written draft. In a separate test of the first edit on tiny files, immediate kill lost the last edit in 10/10 trials. All 10 trials per delay recovered it at 10, 50, 100, 200 and 500 ms. These delays are observations on one machine. Neither test simulates power loss.
+- On the earlier build, a native probe recovered 1,000/1,000 revisions after observing the written draft. In a separate test of the first edit on tiny files, immediate kill lost the last edit in 10/10 trials. All 10 trials per delay recovered it at 10, 50, 100, 200 and 500 ms. These delays are observations on one machine. Neither test simulates power loss.
 - Three passes through 200 small Go files cover cold tabs, repeated edits with synchronous saves and dirty buffers. The save probe returns to the first tab, materializes the hidden window's dispatch tree and invokes the normal Undo and Redo actions. Post-save tabs keep their undo state. This workload does not bound memory for large files.
 - A mixed soak opens and edits fixture files, checks saves and queries, and creates, modifies and removes an external file on a timer. Require the final success line and a zero process exit before counting the soak as passed.
 
@@ -160,3 +164,16 @@ The same run alternated files, symbols and text for 100 additional cycles. The t
 | Complete text search | 47 | 127.1 | 157.8 | 178.6 |
 
 RSS peaked at 168.0 MiB and ended at 124.8 MiB after 30 seconds in Explorer. The saved-tab run with Undo and Redo peaked at 119.3 MiB. File and symbol latency, first text hit, first full scan and idle memory still need improvement. The profile-miss cache helps repeated or extended literal queries. New terms can require a full scan.
+
+### Cross-scope search and first-edit recovery
+
+On Unix, Folio can reuse a literal miss when the new query contains the previous term and case sensitivity permits it. It checks the path and file revision again. Unsaved buffers take precedence. Symbol filtering can reuse misses from valid text files. A text scan that skipped a binary file cannot rule out a declaration. The cache keeps at most three sets of misses and skips inventories above 140,000 paths. Fresh large macOS text scans can use up to 24 workers, with two shared buffers for files over 128 KiB. Repeats can use fewer workers. Compare both query orders before attributing any speedup to the initial scan.
+
+The macOS bundle was killed after the edit callback on a tiny UTF-8 file, with the delays below. Each cell counts trials that retained the **latest** edit. The restored case first confirmed an earlier draft, modified the source externally, restarted the editor, then edited the conflicted draft. The previous draft survived every failed attempt to capture the latest edit. The test verifies the original disk content at each step.
+
+| Buffer before editing | 0 ms | 10 ms | 50 ms | 100 ms | 200 ms | 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Clean | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 |
+| Restored and dirty | 0/10 | 5/10 | 7/10 | 10/10 | 10/10 | 10/10 |
+
+The first small edit now attempts a synchronous write to the local profile. Dirty buffers still batch changes. The observed delays depend on scheduling and storage. The probe cannot establish a guaranteed recovery interval or measure power-loss durability.

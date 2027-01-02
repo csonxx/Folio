@@ -176,6 +176,16 @@ fn local_dir(path: &Path, import: &str) -> Option<PathBuf> {
         return None;
     }
     let dir = dest.join(tail).canonicalize().ok()?;
+    // A nested module is not part of its parent's import namespace.
+    let base = dest.canonicalize().ok()?;
+    if !dir.starts_with(&base)
+        || dir
+            .ancestors()
+            .take_while(|p| *p != base)
+            .any(|p| p.join("go.mod").is_file())
+    {
+        return None;
+    }
     if !dir.starts_with(&boundary)
         || dir
             .ancestors()
@@ -276,6 +286,11 @@ pub(super) fn matches_import(path: &Path, src: &str, start: usize, target: &Path
     let Some((recv, false)) = qualifier(&tree, src, start) else {
         return false;
     };
+    if let Some(pos) = src[..start].rfind(recv)
+        && binding_in(&tree, path, src, pos, recv).is_some()
+    {
+        return false;
+    }
     package_dir(path, src, &tree, recv).is_some_and(|d| target.parent() == Some(d.as_path()))
 }
 pub(super) fn resolve(
@@ -286,24 +301,136 @@ pub(super) fn resolve(
     indices: &[Index],
 ) -> Option<Vec<Hit>> {
     let tree = parse("go", src)?;
+    let member = tree
+        .root_node()
+        .descendant_for_byte_range(start, start + name.len())?;
+    if let Some(sel) = member
+        .parent()
+        .filter(|n| n.kind() == "selector_expression")
+        && let Some(var) = field(sel, "operand")
+    {
+        let expr = if var.kind() == "identifier" {
+            binding_expression(&tree, src, var)
+        } else {
+            Some(var)
+        };
+        if let Some(expr) = expr
+            && let Some((dir, ty)) = imported_receiver(path, src, &tree, expr, indices)
+        {
+            let mut hits = package_hits(&dir, name, true, indices)?;
+            if let Some(ty) = ty {
+                let exact = hits
+                    .iter()
+                    .filter(|h| h.detail.split_once(" · ").is_some_and(|(r, _)| r == ty))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !exact.is_empty() {
+                    return Some(exact);
+                }
+            }
+            hits.sort_by_key(|h| h.path.clone());
+            return Some(hits);
+        }
+    }
     let (recv, chain) = qualifier(&tree, src, start)?;
     let dir = package_dir(path, src, &tree, recv)?;
     if let Some(pos) = src[..start].rfind(recv)
-        && local_binding(path, src, pos, recv).is_some()
+        && binding_in(&tree, path, src, pos, recv).is_some()
     {
         return None;
     }
-    if let Some(idx) = indices.iter().find(|i| dir.starts_with(&i.root)) {
-        let mut saved = idx.scoped(name, true, Some(&dir)).ok()?;
+    package_hits(&dir, name, chain, indices)
+}
+
+fn binding_expression<'t>(
+    tree: &'t tree_sitter::Tree,
+    src: &str,
+    var: Node<'t>,
+) -> Option<Node<'t>> {
+    let id = binding_in(tree, Path::new(""), src, var.start_byte(), text(var, src))?;
+    let pos = tree_sitter::Point::new(id.line, id.col);
+    let mut decl = tree
+        .root_node()
+        .descendant_for_point_range(pos, pos)?
+        .parent()?;
+    if decl.kind() == "expression_list" {
+        decl = decl.parent()?;
+    }
+    if matches!(decl.kind(), "parameter_declaration" | "var_spec") {
+        if let Some(ty) = field(decl, "type") {
+            return Some(ty);
+        }
+        return field(decl, "value")?.named_child(0);
+    }
+    if decl.kind() == "short_var_declaration" && field(decl, "left")?.named_child_count() == 1 {
+        return field(decl, "right")?.named_child(0);
+    }
+    None
+}
+
+// Narrow only on a direct qualified type, literal or one-hop package factory.
+// No inference through interface dispatch, casts or multi-result assignments.
+fn imported_receiver(
+    path: &Path,
+    src: &str,
+    tree: &tree_sitter::Tree,
+    expr: Node,
+    indices: &[Index],
+) -> Option<(PathBuf, Option<String>)> {
+    let raw = text(expr, src);
+    let call = expr.kind() == "call_expression";
+    let head = if call {
+        text(field(expr, "function")?, src)
+    } else {
+        raw.trim_start_matches(['&', '*']).split('{').next()?
+    };
+    let (alias, item) = head.split('[').next()?.trim().split_once('.')?;
+    let valid = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+    if !valid(alias) || !valid(item) {
+        return None;
+    }
+    let pos = expr.start_byte() + raw.find(alias)?;
+    if binding_in(tree, path, src, pos, alias).is_some() {
+        return None;
+    }
+    let dir = package_dir(path, src, tree, alias)?;
+    if !call {
+        return Some((dir, Some(item.into())));
+    }
+    let mut fns = package_hits(&dir, item, false, indices)?;
+    let ty = (|| {
+        if fns.len() != 1 {
+            return None;
+        }
+        let hit = fns.pop()?;
+        if fs::metadata(&hit.path).ok()?.len() > 8 * 1024 * 1024 {
+            return None;
+        }
+        let body = fs::read_to_string(&hit.path).ok()?;
+        let tree = parse("go", &body)?;
+        let pos = tree_sitter::Point::new(hit.line, hit.col);
+        let func = tree
+            .root_node()
+            .descendant_for_point_range(pos, pos)?
+            .parent()?;
+        if func.kind() != "function_declaration" || text(field(func, "name")?, &body) != item {
+            return None;
+        }
+        let ret = field(func, "result")?;
+        let ident = text(ret, &body).trim_start_matches('*').split('[').next()?;
+        valid(ident).then(|| ident.to_string())
+    })();
+    Some((dir, ty))
+}
+
+fn package_hits(dir: &Path, name: &str, chain: bool, indices: &[Index]) -> Option<Vec<Hit>> {
+    if !chain && let Some(idx) = indices.iter().find(|i| dir.starts_with(&i.root)) {
+        let mut saved = idx.scoped(name, true, Some(dir)).ok()?;
         saved.retain(|h| {
-            h.path.parent() == Some(&dir)
+            h.path.parent() == Some(dir)
                 && idx.current(&h.path)
                 && !base(&h.path).ends_with("_test.go")
-                && if chain {
-                    h.detail.contains(" · func (")
-                } else {
-                    h.detail.starts_with("func ")
-                }
+                && h.detail.starts_with("func ")
         });
         if !saved.is_empty() {
             return Some(saved);
@@ -344,17 +471,25 @@ pub(super) fn resolve(
                 }
                 let pos = id.start_position();
                 hits.push(Hit {
+                    matched: None,
                     path: p.clone(),
                     line: pos.row,
                     col: pos.column,
                     label: name.into(),
-                    detail: text(n, &body)
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .chars()
-                        .take(180)
-                        .collect(),
+                    detail: {
+                        let signature: String = text(n, &body)
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(180)
+                            .collect();
+                        if chain {
+                            format!("{} · {signature}", owner(n, &body))
+                        } else {
+                            signature
+                        }
+                    },
                 });
             };
             match top.kind() {
@@ -459,6 +594,7 @@ fn binding_in(
         }
         if let Some(p) = binding {
             return Some(Hit {
+                matched: None,
                 path: path.to_owned(),
                 line: p.row,
                 col: p.column,
@@ -557,5 +693,45 @@ fn explicit_receiver_and_siblings() -> Result<()> {
     {
         assert_eq!(receiver(src, at).as_deref(), Some(kind));
     }
+    Ok(())
+}
+
+#[test]
+fn imported_methods_do_not_cross_receivers() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(root.join("go.mod"), "module example.test/app\n")?;
+    fs::create_dir(root.join("api"))?;
+    fs::write(
+        root.join("api/auth.go"),
+        "package api\ntype Auth struct{}\nfunc (a *Auth) Get(){}\n",
+    )?;
+    fs::write(
+        root.join("api/store.go"),
+        "package api\ntype Store[T any] struct{}\nfunc (s *Store[T]) Get(){}\nfunc Build() *Store[int] {return nil}\n",
+    )?;
+    let p = root.join("main.go");
+    let mut idx = Index::open(root)?;
+    for _ in 0..2 {
+        for body in [
+            "func f(s *remote.Store[int]){s.Get()}",
+            "func f(){s:=&remote.Store[int]{};s.Get()}",
+            "func f(){s:=remote.Build();s.Get()}",
+            "func f(){remote.Build().Get()}",
+        ] {
+            let src = format!("package app\nimport remote \"example.test/app/api\"\n{body}");
+            let out = definitions(
+                &p,
+                &src,
+                src.rfind("Get").unwrap(),
+                std::slice::from_ref(&idx),
+            )?;
+            assert_eq!(out.len(), 1, "{body}: {out:?}");
+            assert_eq!(out[0].path, root.join("api/store.go"));
+        }
+        idx.sync(&files(root))?;
+    }
+    fs::write(root.join("api/go.mod"), "module unrelated.example\n")?;
+    assert!(local_dir(&p, "example.test/app/api").is_none());
     Ok(())
 }

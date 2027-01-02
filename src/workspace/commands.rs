@@ -465,7 +465,7 @@ impl Workspace {
                 self.busy = true;
                 self.info.clear();
                 cx.spawn_in(w, async move |this, cx| {
-                    if !refs {
+                    if !refs && term.len() < 4 {
                         cx.background_executor()
                             .timer(Duration::from_millis(12))
                             .await;
@@ -1905,7 +1905,9 @@ impl Workspace {
                 self.filter(w, cx)
             }
         }
-        self.persist(cx);
+        if !matches!(m, Files | Symbols | Search | Refs) {
+            self.persist(cx);
+        }
         cx.notify();
     }
     pub(super) fn composing(&self, w: &Window, cx: &App) -> bool {

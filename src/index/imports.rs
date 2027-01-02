@@ -154,6 +154,7 @@ fn python(
         }
         let pos = id.start_position();
         return Some(vec![Hit {
+            matched: None,
             path: path.into(),
             line: pos.row,
             col: pos.column,
